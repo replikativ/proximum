@@ -226,9 +226,13 @@
   "Create a private, rootless generation builder from index configuration.
 
    Unlike ordinary `create-index`, this does not create a native branch, head,
-   or branch-registry entry.  It does write the store-wide immutable index
-   configuration needed to reopen a sealed generation.  The GC guard is held
-   before that write and remains held until `rooted!` or `discard!`.
+   or branch-registry entry, and no store-wide index configuration: the
+   settings are kept in every sealed generation. One store can therefore hold
+   generations of several indexes with different settings.  The exception is a
+   store that already has a store-wide configuration, from native branches or an
+   older version: `config` must then agree with it, and settings it leaves out
+   are taken from it.  The GC guard is held before the first write and remains
+   held until `rooted!` or `discard!`.
 
    Continuing from an existing generation shares its append-only mmap cache
    along one linear chain. Independent historical opens still use private
@@ -248,6 +252,10 @@
       (when-not store-id
         (throw (ex-info "Generation builders require a stable Konserve store id"
                         {:reason :generation-requires-store-id})))
+      ;; A store with a store-wide config (native branches, or generations of an
+      ;; older version) holds one configuration only: older versions apply that
+      ;; entry to every generation they open, so a different one would be read
+      ;; with the wrong distance or dimension without an error.
       (let [existing-config (k/get raw-store :index/config nil {:sync? true})
             incompatible
             (when existing-config
@@ -507,13 +515,19 @@
              (contains? source :store-config)))))
 
 (defn- source-store-and-storage
-  [source]
+  [source generation-id]
   (if (generation-config? source)
     (let [raw-store (configured-store source)
-          index-config (k/get raw-store :index/config nil {:sync? true})]
+          snapshot (k/get raw-store generation-id nil {:sync? true})
+          _ (when-not snapshot
+              (throw (ex-info "Generation not found"
+                              {:reason :generation-not-found
+                               :generation-id generation-id})))
+          index-config (storage/index-config raw-store snapshot)]
       (when-not index-config
         (throw (ex-info "Proximum index configuration not found"
-                        {:reason :generation-config-not-found})))
+                        {:reason :generation-config-not-found
+                         :generation-id generation-id})))
       [raw-store
        (storage/create-storage raw-store
                                {:cache-size (or (:cache-size source) 10000)
@@ -525,9 +539,10 @@
   "Return the exact Konserve key set needed to restore `generation-id`.
 
    `source` may be an index/generation handle or a config containing `:store`
-   or `:store-config`."
+   or `:store-config`. The store-wide `:index/config` key is only included for
+   generations written before they carried their own settings."
   [source generation-id]
-  (let [[raw-store pss-storage] (source-store-and-storage source)]
+  (let [[raw-store pss-storage] (source-store-and-storage source generation-id)]
     (gc/generation-reachable-keys raw-store pss-storage generation-id)))
 
 (defn- unique-generation-mmap
@@ -537,7 +552,8 @@
 (defn open-generation
   "Open an exact immutable generation by id, never through a branch head.
 
-  `source` supplies the store and immutable index configuration.  Every open
+  `source` supplies the store and the mmap directory; the index settings come
+  from the generation itself.  Every open
   receives a distinct mmap cache, so unrelated historical views cannot rewrite
   each other's local bytes. `retain-generation-view` creates another logical
   owner of one already-open read handle without copying that cache."

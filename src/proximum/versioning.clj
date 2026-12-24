@@ -29,6 +29,7 @@
    to provide git-like versioning semantics."
   (:refer-clojure :exclude [parents ancestors reset!])
   (:require [proximum.protocols :as p]
+            [proximum.storage :as storage]
             [proximum.vectors :as vectors]
             [proximum.logging :as log]
             [konserve.core :as k]
@@ -79,6 +80,7 @@
 
   (let [edge-store (p/raw-storage idx)
         current-branch (p/current-branch idx)
+        _ (storage/ensure-native-store! edge-store "branch!")
 
         ;; Check branch doesn't already exist
         existing-branches (k/get edge-store :branches nil {:sync? true})
@@ -139,6 +141,13 @@
                              :unsynced-metadata? unsynced-metadata?
                              :hint "(sync! idx) returns a channel - take from it, then branch the index it delivers"})))
 
+        ;; The source may be a detached generation, whose settings the store does
+        ;; not have yet or which differ from those of the native branches. Before
+        ;; the fork, which copies the mmap file.
+        _ (storage/ensure-native-config! edge-store
+                                         (storage/index-config edge-store current-snapshot)
+                                         "branch!")
+
         ;; Use Forkable protocol for clean forking
         forked-vectors (p/fork-vector-storage idx new-branch)
         forked-graph (p/fork-graph-storage idx)
@@ -190,6 +199,7 @@
     (throw (ex-info "Cannot delete main branch" {})))
   (let [edge-store (p/raw-storage idx)
         mmap-dir (p/mmap-dir idx)]
+    (storage/ensure-native-store! edge-store "delete-branch!")
     ;; Remove from branches set
     (k/update edge-store :branches #(disj % branch) {:sync? true})
     ;; Delete mmap file for branch. Files/deleteIfExists rather than
@@ -393,6 +403,10 @@
         snapshot (k/get edge-store commit-id nil {:sync? true})]
     (when-not snapshot
       (throw (ex-info "Commit not found" {:commit-id commit-id})))
+    (storage/ensure-native-store! edge-store "reset!")
+    (storage/ensure-native-config! edge-store
+                                   (storage/index-config edge-store snapshot)
+                                   "reset!")
     ;; Update branch head to point to this commit
     (k/assoc edge-store branch snapshot {:sync? true})
     ;; Return index connected to this state

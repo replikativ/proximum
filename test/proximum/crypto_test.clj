@@ -185,7 +185,11 @@
               store (p/raw-storage synced)]
           (is (:valid? (crypto/verify-from-cold cfg :main {:store store}))
               "the untampered index must verify")
-          (doseq [[field value] {:entrypoint 999999
+          (doseq [[field value] {:index-config
+                                 (assoc (:index-config (k/get store :main nil {:sync? true}))
+                                        :distance :cosine
+                                        :crypto-hash? false)
+                                 :entrypoint 999999
                                  :current-max-level 42
                                  :vector-count 99999
                                  :metadata-pss-root (java.util.UUID/randomUUID)
