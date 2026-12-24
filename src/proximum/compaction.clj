@@ -315,7 +315,7 @@
 
       (log/debug :proximum/compaction "Online compaction: copy complete" {:total total})
       (reset! finished? true))
-    (catch Exception e
+    (catch Throwable e
       (log/error :proximum/compaction "Online compaction copy failed"
                  {:error (.getMessage e)})
       (reset! error-atom e)
@@ -352,8 +352,10 @@
     (when-let [batch-state (.-batch-state state)]
       (when-let [new-idx (:idx @batch-state)]
         (try
-          (a/<!! (p/close! new-idx))
-          (catch Exception e
+          (let [result (a/<!! (p/close! new-idx))]
+            (when (instance? Throwable result)
+              (throw result)))
+          (catch Throwable e
             (log/warn :proximum/compaction "Error closing partial index during cleanup"
                       {:error (.getMessage e)})))))
 
@@ -617,6 +619,16 @@
   (remaining-capacity [state]
     (p/remaining-capacity (.-source-idx state))))
 
+(defn- with-source
+  "`state` on the source index that a sync or flush delivered. A failure is
+   passed on as it is."
+  [^CompactionState state result]
+  (if (instance? Throwable result)
+    result
+    (CompactionState. result (.-batch-state state) (.-delta-log state)
+                      (.-copy-future state) (.-finished? state) (.-error-atom state)
+                      (.-config state) (.-_meta state))))
+
 ;; IndexLifecycle implementation for CompactionState
 (extend-type CompactionState
   p/IndexLifecycle
@@ -631,17 +643,12 @@
     ([state opts]
     ;; Sync delegates to source during compaction - returns channel
      (a/go
-       (let [synced-source (a/<! (p/sync! (.-source-idx state) opts))]
-         (CompactionState. synced-source (.-batch-state state) (.-delta-log state)
-                           (.-copy-future state) (.-finished? state) (.-error-atom state)
-                           (.-config state) (.-_meta state))))))
+       (with-source state (a/<! (p/sync! (.-source-idx state) opts))))))
 
   (flush! [state]
-    ;; Properly thread the source-idx through
-    (let [flushed-source (p/flush! (.-source-idx state))]
-      (CompactionState. flushed-source (.-batch-state state) (.-delta-log state)
-                        (.-copy-future state) (.-finished? state) (.-error-atom state)
-                        (.-config state) (.-_meta state))))
+    ;; Flush delegates to source during compaction - returns channel
+    (a/go
+      (with-source state (a/<! (p/flush! (.-source-idx state))))))
 
   (close! [state]
     ;; Cancel copy if still running, close both indices.
@@ -654,9 +661,10 @@
                    (when-let [new-idx (:idx @batch-state)]
                      (p/close! new-idx)))]
       (a/go
-        (when source-ch (a/<! source-ch))
-        (when new-ch (a/<! new-ch))
-        nil))))
+        (let [source-result (when source-ch (a/<! source-ch))
+              new-result (when new-ch (a/<! new-ch))]
+          ;; nil, or the failure of either index
+          (or source-result new-result))))))
 
 ;; IndexIntrospection implementation for CompactionState
 (extend-type CompactionState
@@ -776,6 +784,19 @@
      :delta-count (count @(.-delta-log state))
      :mapped-ids (count (:id-mapping @(.-batch-state state)))}))
 
+(defn- compaction-failure!
+  "Clean up after a failed online compaction and return its exception. The
+   source index is untouched."
+  [^CompactionState state phase ^Throwable failure]
+  (log/error :proximum/compaction "Online compaction failed, cleaning up"
+             {:phase phase :error (.getMessage failure)})
+  (cleanup-partial-compaction! state)
+  (ex-info "Online compaction failed"
+           {:error :compaction/failed
+            :phase phase
+            :delta-count (count @(.-delta-log state))}
+           failure))
+
 (defn finish-online-compaction!
   "Finish online compaction and return the new compacted index.
 
@@ -789,6 +810,9 @@
 
    Returns:
      New VectorIndex at the configured storage path
+
+     (a channel that delivers it once it is synced, or a Throwable when the
+     sync fails)
 
    Throws:
      If background copy failed or delta application fails"
@@ -844,18 +868,18 @@
              delta-log)]
 
         (log/debug :proximum/compaction "Online compaction complete, syncing")
-        ;; Return channel from sync!
-        (p/sync! final-idx)))
+        ;; Return a channel like sync! does
+        (let [sync-ch (p/sync! final-idx)]
+          (a/thread
+            (let [result (a/<!! sync-ch)]
+              (if (instance? Throwable result)
+                (compaction-failure! state :sync result)
+                result))))))
 
-    (catch Exception e
-      (log/error :proximum/compaction "Online compaction failed, cleaning up"
-                 {:error (.getMessage e)})
-      (cleanup-partial-compaction! state)
-      (throw (ex-info "Online compaction failed"
-                      {:error :compaction/failed
-                       :phase (if @(.-finished? state) :delta-application :copy)
-                       :delta-count (count @(.-delta-log state))}
-                      e)))))
+    (catch Throwable e
+      (throw (compaction-failure! state
+                                  (if @(.-finished? state) :delta-application :copy)
+                                  e)))))
 
 (defn abort-online-compaction!
   "Abort online compaction and clean up.

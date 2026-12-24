@@ -171,6 +171,8 @@
   (merge! [_ source _opts]
     (let [source-kw (keyword (clojure.core/name source))
           synced-idx (a/<!! (versioning/merge! idx source-kw {:ids :all}))]
+      (when (instance? Throwable synced-idx)
+        (throw synced-idx))
       (->ProximumSystem synced-idx mmap-dir system-name)))
 
   (conflicts [this _a _b] (yp/conflicts this _a _b nil))

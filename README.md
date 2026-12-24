@@ -293,6 +293,17 @@ Storage operations are non-blocking and return immediately for efficient I/O:
     (a/<!!))
 ```
 
+A failed operation delivers its exception as a value, so check for it. A failed
+`sync!` creates no commit and keeps the data; call it again on the same index to
+retry:
+
+```clojure
+(let [result (a/<!! (prox/sync! idx))]
+  (if (instance? Throwable result)
+    (throw result)
+    result))
+```
+
 **Clojure - Async composition:**
 ```clojure
 (a/go
@@ -305,7 +316,7 @@ Storage operations are non-blocking and return immediately for efficient I/O:
 ```java
 // Block with .get() or .join()
 store = store.sync().get();
-store = store.flush().join();
+store = store.flush().join();  // a failure is thrown as an exception
 store.close().get();
 ```
 

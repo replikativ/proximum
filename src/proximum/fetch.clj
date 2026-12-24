@@ -22,7 +22,7 @@
    matter. (The same reasoning, and the same shape, as
    persistent-sorted-set's warm fetch-wave.)"
   (:require [konserve.core :as k])
-  (:import [java.util.concurrent Executors ExecutorService Callable Future TimeUnit]))
+  (:import [java.util.concurrent Callable ExecutionException Executors ExecutorService Future TimeUnit]))
 
 (def default-width
   "Concurrent in-flight fetches. Chosen to match persistent-sorted-set's warm
@@ -30,10 +30,27 @@
    A starting point to measure against your store, not a constant to inherit."
   64)
 
+(defn- require-all
+  [tagged-keys values]
+  (let [missing (into [] (comp (filter (fn [[_ value]] (nil? value))) (map first)) values)]
+    (when (seq missing)
+      (let [missing? (set missing)]
+        (throw (ex-info "The store is missing chunks that this index needs"
+                        {:reason :chunks-missing
+                         :missing-chunks (count missing)
+                         :chunks (count tagged-keys)
+                         :store-keys (into [] (comp (filter (comp missing? first))
+                                                    (map second)
+                                                    (take 10))
+                                           tagged-keys)
+                         :hint "The store is damaged or incomplete. Load an earlier commit, or rebuild the index from its source data"}))))
+    (into {} values)))
+
 (defn fetch-all!
   "Fetch `[tag konserve-key]` pairs from `store` with at most `width` reads in
-   flight; returns `{tag value}` for the keys that exist (a missing key simply
-   contributes no entry, matching the `when-let` the serial loops used).
+   flight; returns `{tag value}`. A commit names every chunk it needs, so a key
+   that is missing throws: the index would otherwise answer with zero vectors
+   or an incomplete graph.
 
    `width` <= 1 degrades to the serial behaviour this replaces — useful as a
    control, and as an escape hatch for a store that dislikes concurrency."
@@ -44,11 +61,10 @@
        (empty? tagged-keys) {}
 
        (<= (long (or width 1)) 1)
-       (into {}
-             (keep (fn [[tag kkey]]
-                     (when-let [v (k/get store kkey nil {:sync? true})]
-                       [tag v])))
-             tagged-keys)
+       (require-all tagged-keys
+                    (mapv (fn [[tag kkey]]
+                            [tag (k/get store kkey nil {:sync? true})])
+                          tagged-keys))
 
        :else
        (let [^ExecutorService pool (Executors/newFixedThreadPool
@@ -60,11 +76,13 @@
                                                (call [_]
                                                  [tag (k/get store kkey nil {:sync? true})])))
                                            tagged-keys))]
-             (into {}
-                   (keep (fn [^Future f]
-                           (let [[tag v] (.get f)]
-                             (when (some? v) [tag v]))))
-                   futures))
+             (require-all tagged-keys
+                          (mapv (fn [^Future f]
+                                  (try
+                                    (.get f)
+                                    (catch ExecutionException e
+                                      (throw (or (ex-cause e) e)))))
+                                futures)))
            (finally
              (.shutdown pool)
              (.awaitTermination pool 300 TimeUnit/SECONDS))))))))

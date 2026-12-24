@@ -34,6 +34,7 @@
    - SoftReferences let JVM evict chunks under memory pressure
    - Only hot chunks stay in memory, cold chunks reload on demand"
   (:require [konserve.core :as k]
+            [proximum.writes :as writes]
             [clojure.core.async :as a]
             [hasch.core :as hasch])
   (:import [proximum.internal PersistentEdgeIndex ChunkStorage]
@@ -122,8 +123,12 @@
       ;; PES passes encoded position, look up storage address from address-map
       ;; Returns nil if not in map (chunk not persisted yet)
       (when-let [storage-addr (get @address-map-atom encoded-position)]
-        (when-let [data (k/get store (chunk-key storage-addr) nil {:sync? true})]
-          (bytes-to-chunk data))))
+        (if-let [data (k/get store (chunk-key storage-addr) nil {:sync? true})]
+          (bytes-to-chunk data)
+          (throw (ex-info "The store is missing an edge chunk that this index needs"
+                          {:reason :chunks-missing
+                           :position encoded-position
+                           :store-keys [(chunk-key storage-addr)]})))))
 
     (accessed [_ address]
       ;; Could track LRU here, but JVM SoftReference handles eviction
@@ -140,8 +145,8 @@
 (defn flush-dirty-chunks-async!
   "Fire async writes for all dirty chunks with COW semantics.
    Generates new unique storage addresses for each dirty chunk.
-   Returns {:channels #{...} :address-map {...} :new-addresses {...} :chunk-hashes [...]}
-   with pending write channels, merged address map, new addresses for dirty chunks,
+   Returns {:writes #{...} :address-map {...} :new-addresses {...} :chunk-hashes [...]}
+   with pending writes (see proximum.writes), merged address map, new addresses for dirty chunks,
    and chunk hashes for crypto-hash mode.
    Returns nil if no dirty chunks.
 
@@ -162,14 +167,14 @@
            ;; In crypto-hash mode: address = hash(content) (merkle)
            ;; In normal mode: address = random long
            result (reduce
-                   (fn [{:keys [channels new-addrs chunk-hashes]} pos]
+                   (fn [{:keys [writes new-addrs chunk-hashes]} pos]
                      (if-let [chunk (.getChunkByAddress pes pos)]
                        (let [chunk-bytes (chunk-to-bytes chunk)
                              ;; In merkle mode, address IS the hash
                              storage-addr (if crypto-hash?
                                             (hash-chunk chunk-bytes)
                                             (generate-storage-address))]
-                         {:channels (conj channels (k/assoc store (chunk-key storage-addr) chunk-bytes {:immutable? true} {:sync? false}))
+                         {:writes (conj writes (writes/start! store (chunk-key storage-addr) chunk-bytes nil))
                           :new-addrs (assoc new-addrs pos storage-addr)
                           ;; In merkle mode, address IS the hash - no separate tracking needed
                           ;; but we keep chunk-hashes for commit hash computation
@@ -191,7 +196,7 @@
                                         :layer (PersistentEdgeIndex/decodeLayer pos)
                                         :chunk-idx (PersistentEdgeIndex/decodeChunkIdx pos)
                                         :hint "The chunk was marked modified but is no longer in memory or storage"}))))
-                   {:channels #{} :new-addrs {} :chunk-hashes []}
+                   {:writes #{} :new-addrs {} :chunk-hashes []}
                    dirty-positions)
            new-addresses (:new-addrs result)
            ;; Only positions that actually got a new address are rewritten. A
@@ -199,7 +204,7 @@
            ;; than vanishing from the map (a vanished position is never loaded
            ;; on restore, and its blob is then collected as garbage).
            address-map (merge (or existing-address-map {}) new-addresses)]
-       {:channels (:channels result)
+       {:writes (:writes result)
         :address-map address-map
         :new-addresses new-addresses
         ;; Exactly what this flush covered, so the caller clears only these
@@ -208,13 +213,13 @@
         :chunk-hashes (:chunk-hashes result)}))))
 
 (defn sync-edges!
-  "Wait for all pending edge write channels, then write metadata with {:sync? true}.
+  "Wait for all pending edge writes, then write metadata with {:sync? true}.
    Clears dirty set after successful sync.
 
    Arguments:
      store - Konserve store
      pes - PersistentEdgeIndex
-     pending-channels - Set of async write channels to wait for
+     pending-writes - Set of pending writes to wait for
      address-map - Complete position->storage-address map
      new-addresses - Map of just the new addresses assigned to dirty chunks
 
@@ -225,16 +230,18 @@
      :parent-commit-hash - Parent commit hash (for crypto-hash chain)
 
    Returns:
-     Channel that delivers {:address-map ... :commit-hash ...} when sync completes."
-  ([store pes pending-channels address-map new-addresses]
-   (sync-edges! store pes pending-channels address-map new-addresses {}))
-  ([store ^PersistentEdgeIndex pes pending-channels address-map new-addresses
+     Channel that delivers {:address-map ... :commit-hash ...} when sync completes,
+     or a Throwable."
+  ([store pes pending-writes address-map new-addresses]
+   (sync-edges! store pes pending-writes address-map new-addresses {}))
+  ([store ^PersistentEdgeIndex pes pending-writes address-map new-addresses
     {:keys [softify? chunk-hashes parent-commit-hash] :or {softify? false}}]
    ;; Wait for all pending chunk writes asynchronously
    (a/go
      (try
-       (doseq [ch pending-channels]
-         (a/<! ch))
+       (let [outcome (a/<! (writes/await-all pending-writes))]
+         (when (instance? Throwable outcome)
+           (throw outcome)))
 
        ;; Compute commit hash if we have new chunk hashes
        (let [new-commit-hash (when (seq chunk-hashes)
@@ -256,8 +263,8 @@
 
          {:address-map address-map
           :commit-hash commit-hash})
-       (catch Exception e
-         (throw e))))))
+       (catch Throwable e
+         e)))))
 
 (defn flush-dirty-chunks!
   "Persist all dirty chunks to Konserve store (blocking).
@@ -272,9 +279,9 @@
    (flush-dirty-chunks! store pes existing-address-map {}))
   ([store ^PersistentEdgeIndex pes existing-address-map
     {:keys [crypto-hash? parent-commit-hash] :as opts}]
-   (if-let [{:keys [channels address-map new-addresses chunk-hashes]}
+   (if-let [{:keys [writes address-map new-addresses chunk-hashes]}
             (flush-dirty-chunks-async! store pes existing-address-map opts)]
-     (sync-edges! store pes channels address-map new-addresses
+     (sync-edges! store pes writes address-map new-addresses
                   {:chunk-hashes chunk-hashes
                    :parent-commit-hash parent-commit-hash})
      {:address-map existing-address-map

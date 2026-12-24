@@ -11,6 +11,7 @@
    independent logical counts, durable chunk roots, graphs, and close lifetimes.
    Only true branch divergence copies the mmap."
   (:require [clojure.core.async :as a]
+            [clojure.java.io :as io]
             [konserve.core :as k]
             [konserve.gc-guard :as guard]
             [konserve.protocols :as kp]
@@ -365,8 +366,7 @@
       (let [parents (if-let [source (:source-generation builder)] #{source} #{})
             result (a/<!! (p/sync! @(:index-atom builder)
                                    {:parents parents
-                                    :publish-branch? false
-                                    :return-errors? true}))]
+                                    :publish-branch? false}))]
         (if (instance? Throwable result)
           (do
             (reset! (:status builder) :failed)
@@ -565,10 +565,14 @@
                      (when idx (p/mmap-dir idx))
                      (System/getProperty "java.io.tmpdir"))
         mmap-path (unique-generation-mmap mmap-dir generation-id)
-        idx (writing/load-commit nil generation-id
-                                 :store raw-store
-                                 :mmap-dir mmap-dir
-                                 :mmap-path mmap-path)
+        idx (try
+              (writing/load-commit nil generation-id
+                                   :store raw-store
+                                   :mmap-dir mmap-dir
+                                   :mmap-path mmap-path)
+              (catch Throwable failure
+                (io/delete-file mmap-path true)
+                (throw failure)))
         _ (vectors/mark-mmap-disposable! (p/vector-storage idx))
         resource (->GenerationViewResource idx (p/current-commit idx) mmap-path
                                            (kp/store-id raw-store)
@@ -601,7 +605,9 @@
    the generation does not delete the branch cache.
 
    A sealed-but-unrooted generation must first be acknowledged with `rooted!`
-   or abandoned with `discard!`."
+   or abandoned with `discard!`.
+
+   Returns a channel that closes when done, or delivers a Throwable."
   [generation]
   (let [idx (:index generation)
         closed? (:closed? generation)]
@@ -616,16 +622,17 @@
       (if (compare-and-set! closed? false true)
         (a/thread
           (try
-            (release-view-resource! (:resource generation))
-            (finally
-              (.clean ^Cleaner$Cleanable @(:cleanable* generation))))
-          nil)
+            (try
+              (release-view-resource! (:resource generation))
+              (finally
+                (.clean ^Cleaner$Cleanable @(:cleanable* generation))))
+            nil
+            (catch Throwable failure
+              failure)))
         (doto (a/chan) a/close!))
 
       (compare-and-set! closed? false true)
-      (a/go
-        (a/<! (p/close! idx))
-        nil)
+      (p/close! idx)
 
       :else
       (doto (a/chan) a/close!))))

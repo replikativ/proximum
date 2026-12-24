@@ -31,7 +31,10 @@
      Bytes 32-63: reserved
      Byte 64+:    vector data"
   (:require
-   [proximum.fetch :as fetch] [konserve.core :as k]
+   [proximum.fetch :as fetch]
+   [proximum.logging :as log]
+   [proximum.writes :as writes]
+   [konserve.core :as k]
    [proximum.distance :as dist]
    [clojure.core.async :as a]
    [hasch.core :as hasch])
@@ -116,7 +119,7 @@
             chunk-size     ;; vectors per chunk (for konserve)
             count-atom     ;; atom holding current count (may be ahead of konserve)
             write-buffer   ;; atom: vectors pending write to current chunk
-            pending-writes ;; atom: #{channels} from async k/assoc calls
+            pending-writes ;; atom: #{pending chunk writes}, see proximum.writes
    ;; Mmap cache fields
             mmap-path      ;; path to mmap file (user-provided or temp)
             owns-mmap-file? ;; true when WE generated the path, so close! may
@@ -158,29 +161,6 @@
   "Calculate byte offset for vector at given index in mmap."
   ^long [^long dim ^long idx]
   (+ HEADER-SIZE (* idx dim 4)))
-
-(defn- vectors->bytes
-  "Convert vector of float arrays to byte array."
-  ^bytes [vectors ^long dim]
-  (let [n (count vectors)
-        buf (ByteBuffer/allocate (* n dim 4))]
-    (.order buf ByteOrder/LITTLE_ENDIAN)
-    (doseq [^floats v vectors]
-      (dotimes [i dim]
-        (.putFloat buf (aget v i))))
-    (.array buf)))
-
-(defn- bytes->vectors
-  "Convert byte array to vector of float arrays."
-  [^bytes data ^long dim]
-  (let [buf (ByteBuffer/wrap data)
-        _ (.order buf ByteOrder/LITTLE_ENDIAN)
-        n (quot (alength data) (* dim 4))]
-    (vec (for [_ (range n)]
-           (let [v (float-array dim)]
-             (dotimes [i dim]
-               (aset v i (.getFloat buf)))
-             v)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Mmap Header Operations
@@ -341,6 +321,16 @@
         (dotimes [i n-bytes]
           (.put buf (.get src-buf)))))))
 
+(defn- read-chunk-bytes
+  "The bytes of the first `n` vectors of a chunk, from the mmap. The store and
+   the mmap use the same layout."
+  ^bytes [^MappedByteBuffer buf dim chunk-size chunk-id n]
+  (let [data (byte-array (* (long n) (long dim) 4))
+        ^MappedByteBuffer local-buf (.duplicate buf)]
+    (.position local-buf (int (vector-offset (long dim) (* (long chunk-id) (long chunk-size)))))
+    (.get local-buf data)
+    data))
+
 (defn create-store*
   "Internal: Create a new vector store with mmap cache.
    Called only from create-index. All params required."
@@ -487,16 +477,21 @@
     ;; (see proximum.fetch). Every chunk lands at its own mmap offset, but the
     ;; buffer writes stay on this one thread anyway — only the konserve reads,
     ;; which are the cost, fan out.
-     (let [chunk-data (fetch/fetch-all!
-                       store
-                       (for [cid (range start-chunk end-chunk)
-                             :let [addr (get address-map cid)]
-                             :when addr]
-                         [cid (chunk-key addr)])
-                       fetch-width)]
-       (doseq [cid (range start-chunk end-chunk)]
-         (when-let [data (get chunk-data cid)]
-           (load-chunk-bytes-to-mmap! mmap-buf dim chunk-size cid data))))
+    ;; A chunk that cannot be loaded is an error: its vectors would read as
+    ;; zeros. Release the mapping then, since nobody owns it yet.
+     (try
+       (let [chunk-data (fetch/fetch-all!
+                         store
+                         (for [cid (range start-chunk end-chunk)]
+                           [cid (chunk-key (get address-map cid))])
+                         fetch-width)]
+         (doseq [[cid data] chunk-data]
+           (load-chunk-bytes-to-mmap! mmap-buf dim chunk-size cid data)))
+       (catch Throwable failure
+         (.close ^Arena arena)
+         (when-not mmap-path
+           (.delete (File. ^String actual-mmap-path)))
+         (throw failure)))
     ;; Loading rewrote the file, so restamp it to describe what it now holds.
     ;;
     ;; The stamp has to track CONTENTS, not the last sync. Opening an older or
@@ -538,9 +533,16 @@
                nil)]                          ;; linear-parent
        (reset! (:linear-tip resource) vs)
        vs))))
-(defn flush-write-buffer-async!
+(defn- write-chunk-async!
+  "Write the first `n` vectors of a chunk to konserve and track the write."
+  [^VectorStore vs cid addr ^bytes chunk-bytes n]
+  (swap! (:pending-writes vs) conj
+         (writes/start! (:store vs) (chunk-key addr) chunk-bytes
+                        {:chunk-id cid :address addr :vectors n})))
+
+(defn- flush-write-buffer-async!
   "Flush pending vectors to konserve asynchronously.
-   Fires async k/assoc and adds channel to pending-writes.
+   Starts the write and adds it to pending-writes.
    Does NOT wait or update metadata - that happens on sync!.
 
    Thread-safe: caller must hold lock on vs.
@@ -549,43 +551,64 @@
    - Computes content hash for each chunk
    - Tracks hashes in pending-chunk-hashes for commit computation"
   [^VectorStore vs]
-  ;; Note: Assumes caller holds lock on vs (called from append! and sync!)
   (let [buffer @(:write-buffer vs)]
     (when (seq buffer)
-      (let [store (:store vs)
-            dim (:dim vs)
-            chunk-size (:chunk-size vs)
+      (let [chunk-size (long (:chunk-size vs))
             crypto-hash? (:crypto-hash? vs)
-            current-count @(:count-atom vs)
-            start-idx (- current-count (count buffer))
-            cid (chunk-id start-idx chunk-size)
-            ;; Load existing chunk if partial (need current address)
-            existing-addr (get @(:chunk-address-map vs) cid)
-            existing-chunk (when existing-addr
-                             (k/get store (chunk-key existing-addr) nil {:sync? true}))
-            existing-vecs (if existing-chunk
-                            (bytes->vectors existing-chunk dim)
-                            [])
-            ;; Append new vectors
-            new-vecs (into existing-vecs buffer)
-            ;; Compute chunk bytes and address
-            chunk-bytes (vectors->bytes new-vecs dim)
+            current-count (long @(:count-atom vs))
+            cid (chunk-id (- current-count (count buffer)) chunk-size)
+            n (- current-count (* cid chunk-size))
+            ;; The whole chunk, from the mmap: append! has written the buffered
+            ;; vectors there, next to those an earlier flush persisted. Reading
+            ;; the earlier part back from konserve instead would miss it while
+            ;; its write is still in flight or has failed.
+            chunk-bytes (read-chunk-bytes (:mmap-buf vs) (:dim vs) chunk-size cid n)
             ;; In merkle mode: address = hash(content)
             ;; In normal mode: address = random UUID
             new-addr (if crypto-hash?
                        (hash-chunk chunk-bytes)
-                       (generate-chunk-address))
-            store-key (chunk-key new-addr)
-            ;; Store chunk - ASYNC (content-addressed/COW write-once → immutable)
-            ch (k/assoc store store-key chunk-bytes {:immutable? true} {:sync? false})]
+                       (generate-chunk-address))]
+        (write-chunk-async! vs cid new-addr chunk-bytes n)
         ;; Track hash (merkle mode only) and update address map (always)
         (when crypto-hash?
           (swap! (:pending-chunk-hashes vs) conj new-addr))
         (swap! (:chunk-address-map vs) assoc cid new-addr)
-        ;; Add channel to pending writes
-        (swap! (:pending-writes vs) conj ch)
         ;; Clear buffer
         (reset! (:write-buffer vs) [])))))
+
+(defn- retry-failed-writes!
+  "Start failed chunk writes again, with the same address and content. A chunk
+   that has a newer version by now is dropped. Caller must hold lock on vs."
+  [^VectorStore vs]
+  (doseq [{cid :chunk-id addr :address n :vectors :as write} @(:pending-writes vs)
+          :let [failure (writes/failure write)]
+          :when failure]
+    (swap! (:pending-writes vs) disj write)
+    (when (= addr (get @(:chunk-address-map vs) cid))
+      (log/warn :proximum/sync "Retrying a failed vector chunk write"
+                {:chunk-id cid :error (ex-message failure)})
+      (write-chunk-async! vs cid addr
+                          (read-chunk-bytes (:mmap-buf vs) (:dim vs) (:chunk-size vs) cid n)
+                          n))))
+
+(defn flush-async!
+  "Start writing everything konserve does not have yet, including chunks whose
+   earlier write failed. Returns the pending writes for `await-writes!`."
+  [^VectorStore vs]
+  (locking vs
+    (retry-failed-writes! vs)
+    (flush-write-buffer-async! vs)
+    @(:pending-writes vs)))
+
+(defn await-writes!
+  "A channel that delivers `:ok` once `pending` has landed, or a Throwable.
+   Failed writes stay pending, so that the next flush starts them again."
+  [^VectorStore vs pending]
+  (a/go
+    (let [outcome (a/<! (writes/await-all pending))]
+      (swap! (:pending-writes vs)
+             #(reduce disj % (remove writes/failure pending)))
+      outcome)))
 
 (defn append!
   "Append a vector to the store.
@@ -683,8 +706,8 @@
    After sync!, konserve is consistent with mmap state.
 
    Returns:
-     Channel that delivers the VectorStore when sync completes.
-     Use <! in go-block or <!! to block.
+     Channel that delivers the VectorStore when sync completes, or a Throwable
+     when a chunk could not be written. Use <! in go-block or <!! to block.
 
    Options (for testing):
      :crash-point - Simulate crash at specific point:
@@ -697,36 +720,34 @@
   ([^VectorStore vs] (sync! vs nil))
   ([^VectorStore vs {:keys [crash-point]}]
    ;; Lock to prevent concurrent appends during initial sync phase
-   ;; Capture channels and do sync operations under lock
-   (let [channels-to-wait (locking vs
-                            (let [store (:store vs)
-                                  dim (:dim vs)
-                                  chunk-size (:chunk-size vs)
-                                  current-count @(:count-atom vs)
-                                  ^MappedByteBuffer mmap-buf (:mmap-buf vs)]
+   ;; Capture writes and do sync operations under lock
+   (let [writes-to-await (locking vs
+                           (let [current-count @(:count-atom vs)
+                                 ^MappedByteBuffer mmap-buf (:mmap-buf vs)]
                               ;; 1. Flush partial chunk if any (async)
-                              (flush-write-buffer-async! vs)
-                              (when (= crash-point :after-flush-buffer) (throw-crash! crash-point))
+                             (flush-async! vs)
+                             (when (= crash-point :after-flush-buffer) (throw-crash! crash-point))
 
                               ;; 2. Force mmap to disk
-                              (.force mmap-buf)
-                              (when (= crash-point :after-first-force) (throw-crash! crash-point))
+                             (.force mmap-buf)
+                             (when (= crash-point :after-first-force) (throw-crash! crash-point))
 
                               ;; 3. Update mmap header with current count
-                              (update-header-count! mmap-buf current-count)
-                              (when (= crash-point :after-header-update) (throw-crash! crash-point))
+                             (update-header-count! mmap-buf current-count)
+                             (when (= crash-point :after-header-update) (throw-crash! crash-point))
 
                               ;; 4. Force mmap again (commits header)
-                              (.force mmap-buf)
-                              (when (= crash-point :after-second-force) (throw-crash! crash-point))
+                             (.force mmap-buf)
+                             (when (= crash-point :after-second-force) (throw-crash! crash-point))
 
-                              ;; Capture channels to wait for (release lock before waiting)
-                              @(:pending-writes vs)))]
+                              ;; Capture writes to wait for (release lock before waiting)
+                             @(:pending-writes vs)))]
      ;; 5. Wait for all pending konserve writes asynchronously
      (a/go
        (try
-         (doseq [ch channels-to-wait]
-           (a/<! ch))
+         (let [outcome (a/<! (await-writes! vs writes-to-await))]
+           (when (instance? Throwable outcome)
+             (throw outcome)))
          (when (= crash-point :after-pending-writes) (throw-crash! crash-point))
 
          ;; 6. Compute commit hash (metadata is stored per-branch in snapshots now)
@@ -744,13 +765,10 @@
                     #(vec (drop (count pending-hashes) %)))))
          (when (= crash-point :after-metadata-write) (throw-crash! crash-point))
 
-         ;; 7. Atomically remove only the channels we waited on
-         (swap! (:pending-writes vs) #(reduce disj % channels-to-wait))
-
          ;; Return the VectorStore
          vs
-         (catch Exception e
-           (throw e)))))))
+         (catch Throwable e
+           e))))))
 
 (defn flush!
   "Flush any pending writes. Alias for sync! for backwards compatibility."
