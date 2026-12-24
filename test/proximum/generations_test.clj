@@ -269,7 +269,8 @@
                                 {:generation-ids
                                  #{(generations/generation-id sealed)}})
                "create-index" #(core/create-index config)
-               "branch!" #(core/branch! index :feature)}]
+               "branch!" #(core/branch! index :feature)
+               "delete-branch!" #(core/delete-branch! index :db)}]
         (is (= :store-owned-by-another-database (refusal f)) operation))
       (is (nil? (k/get raw-store :index/config nil {:sync? true})))
       (doseq [[key value] owner]

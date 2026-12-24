@@ -55,8 +55,8 @@ for them. Native branches are opened by name and still share one store-wide
 Generations may also live in the embedding database's own store. That
 database's garbage collector must then keep `reachable-keys` of every generation
 it still refers to, and it must be the only collector. Proximum's `gc!`,
-`create-index` and `branch!` refuse a store whose `:branches` belong to another
-database.
+`create-index`, `branch!` and `delete-branch!` refuse a store whose `:branches`
+belong to another database.
 
 Linear descendants use distinct logical vector-store handles over one
 reference-counted, append-only mmap. They retain independent vector counts,

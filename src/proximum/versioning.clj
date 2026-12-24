@@ -192,6 +192,7 @@
     (throw (ex-info "Cannot delete main branch" {})))
   (let [edge-store (p/raw-storage idx)
         mmap-dir (p/mmap-dir idx)]
+    (storage/ensure-native-store! edge-store "delete-branch!")
     ;; Remove from branches set
     (k/update edge-store :branches #(disj % branch) {:sync? true})
     ;; Delete mmap file for branch. Files/deleteIfExists rather than
