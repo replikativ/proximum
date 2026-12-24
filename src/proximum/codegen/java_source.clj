@@ -449,8 +449,11 @@
          "            Object channel = " java-var-name "Fn.invoke(clojureIndex);\n"
          "            // Block until cleanup completes\n"
          "            IFn takeFn = Clojure.var(\"clojure.core.async\", \"<!!\");\n"
-         "            takeFn.invoke(channel);\n"
-         "        } catch (Exception e) {\n"
+         "            Object result = takeFn.invoke(channel);\n"
+         "            if (result instanceof Throwable) {\n"
+         "                throw (Throwable) result;\n"
+         "            }\n"
+         "        } catch (Throwable e) {\n"
          "            throw new RuntimeException(\"Close failed\", e);\n"
          "        }\n")))
 
@@ -1199,7 +1202,8 @@ public class ProximumVectorStore implements AutoCloseable {
      *
      * @param channel the core.async channel
      * @param converter function to convert the channel result to the desired Java type
-     * @return CompletableFuture that completes when the channel delivers a value
+     * @return CompletableFuture that completes when the channel delivers a value,
+     *         exceptionally when that value is an exception
      */
     @SuppressWarnings(\"unchecked\")
     private static <T> CompletableFuture<T> channelToCompletableFuture(
@@ -1210,8 +1214,15 @@ public class ProximumVectorStore implements AutoCloseable {
                 // Block on background thread, not caller thread
                 IFn takeFn = Clojure.var(\"clojure.core.async\", \"<!!\");
                 Object result = takeFn.invoke(channel);
+                // A failed operation delivers its exception as a value.
+                if (result instanceof Throwable) {
+                    throw (Throwable) result;
+                }
+                if (result == null) {
+                    throw new IllegalStateException(\"The operation ended without a result\");
+                }
                 return converter.apply(result);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 throw new RuntimeException(\"Async operation failed\", e);
             }
         });

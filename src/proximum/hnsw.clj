@@ -20,6 +20,7 @@
             [proximum.storage :as storage]
             [proximum.edges :as edges]
             [proximum.metadata :as meta]
+            [proximum.writes :as writes]
             [proximum.writing :as writing]
             [proximum.crypto :as crypto]
             [proximum.logging :as log]
@@ -997,6 +998,21 @@
           (.run ^Runnable lease)
           (throw failure))))))
 
+(defn- await-chunk-writes!
+  "A channel that delivers `:ok` once all vector and edge chunks have landed, or
+   a Throwable once all writes have finished.
+
+   A failed vector chunk stays pending and is written again by the next flush.
+   Failed edge chunks need no tracking: their positions stay dirty until a flush
+   succeeds, so the next one writes them under new addresses."
+  [vs vec-writes edge-pending edge-writes]
+  (a/go
+    (let [vec-outcome (a/<! (vectors/await-writes! vs vec-writes))
+          edge-outcome (a/<! (writes/await-all edge-writes))]
+      (when edge-pending
+        (swap! edge-pending #(reduce disj % edge-writes)))
+      (if (instance? Throwable vec-outcome) vec-outcome edge-outcome))))
+
 ;; IndexLifecycle protocol implementation
 (extend-type HnswIndex
   p/IndexLifecycle
@@ -1013,38 +1029,31 @@
     (let [vs (.-vectors idx)
           edge-store (:edge-store (.-state idx))
           pes (.-pes-edges idx)
-          _ (vectors/flush-write-buffer-async! vs)
+          vec-writes (vectors/flush-async! vs)
           flushed-positions (atom nil)
           new-address-map
           (if edge-store
-            (if-let [{:keys [channels address-map] :as flush-result}
+            (if-let [{:keys [writes address-map] :as flush-result}
                      (edges/flush-dirty-chunks-async! edge-store pes (:address-map (.-state idx))
                                                       {:crypto-hash? (:crypto-hash? (.-state idx))})]
               (do
-                (swap! (:pending-edge-writes (.-state idx)) into channels)
+                (swap! (:pending-edge-writes (.-state idx)) into writes)
                 (reset! flushed-positions (:flushed-positions flush-result))
                 address-map)
               (:address-map (.-state idx)))
             (:address-map (.-state idx)))
           _ (when-let [mmap-buf (:mmap-buf vs)]
               (.force ^java.nio.MappedByteBuffer mmap-buf))
-          vec-channels-to-wait @(:pending-writes vs)
           edge-pending (:pending-edge-writes (.-state idx))
-          edge-channels-to-wait (when edge-pending @edge-pending)]
+          edge-writes (when edge-pending @edge-pending)]
 
       ;; Wait asynchronously
       (a/go
         (try
-          ;; Wait for vector writes
-          (doseq [ch vec-channels-to-wait]
-            (a/<! ch))
-          (swap! (:pending-writes vs) #(reduce disj % vec-channels-to-wait))
-
-          ;; Wait for edge writes
-          (when edge-channels-to-wait
-            (doseq [ch edge-channels-to-wait]
-              (a/<! ch))
-            (swap! edge-pending #(reduce disj % edge-channels-to-wait)))
+          ;; Wait for vector and edge writes
+          (let [outcome (a/<! (await-chunk-writes! vs vec-writes edge-pending edge-writes))]
+            (when (instance? Throwable outcome)
+              (throw outcome)))
 
           ;; Clear dirty marks for exactly what this flush persisted
           (when edge-store
@@ -1053,8 +1062,8 @@
           ;; Return updated index with new address-map
           (update-hnsw-index idx {:address-map new-address-map
                                   :commit-id (:commit-id (.-state idx))})
-          (catch Exception e
-            (throw e))))))  ; Close: try, go, let, flush!
+          (catch Throwable e
+            e)))))  ; Close: try, go, let, flush!
 
   (sync!
     ([idx]
@@ -1101,7 +1110,7 @@
                                            "branch! BEFORE writing to commit this work somewhere of its own.")})))
 
            ;; 1. Fire async flush for vectors
-           _ (vectors/flush-write-buffer-async! vs)
+           vec-writes (vectors/flush-async! vs)
 
            ;; 2. Fire async flush for edges (COW: generates new storage addresses)
            edges-async-result
@@ -1112,7 +1121,7 @@
            ;; Track new address-map from edge flush
            new-address-map (if edges-async-result
                              (do
-                               (swap! (:pending-edge-writes state) into (:channels edges-async-result))
+                               (swap! (:pending-edge-writes state) into (:writes edges-async-result))
                                (:address-map edges-async-result))
                              (:address-map state))
 
@@ -1122,28 +1131,19 @@
                (vectors/update-header-count! mmap-buf (vectors/count-vectors vs))
                (.force ^java.nio.MappedByteBuffer mmap-buf))
 
-           ;; Capture channels to wait for
-           vec-channels-to-wait @(:pending-writes vs)
+           ;; Capture writes to wait for
            edge-pending (:pending-edge-writes state)
-           edge-channels-to-wait (when edge-pending @edge-pending)]
+           edge-writes (when edge-pending @edge-pending)]
 
        ;; 4-7. Wait for writes and complete sync asynchronously
        (let [result-chan (a/go
                            (try
-           ;; Wait for vector writes
-                             (loop [[ch & r] vec-channels-to-wait]
-                               (when ch
-                                 (a/<! ch)
-                                 (recur r)))
-                             (swap! (:pending-writes vs) #(reduce disj % vec-channels-to-wait))
-
-           ;; Wait for edge writes
-                             (when edge-channels-to-wait
-                               (loop [[ch & r] edge-channels-to-wait]
-                                 (when ch
-                                   (a/<! ch)
-                                   (recur r)))
-                               (swap! edge-pending #(reduce disj % edge-channels-to-wait)))
+           ;; Wait for vector and edge writes. Without all of them there must be
+           ;; no commit: it would name chunks the store does not have.
+                             (let [outcome (a/<! (await-chunk-writes! vs vec-writes
+                                                                      edge-pending edge-writes))]
+                               (when (instance? Throwable outcome)
+                                 (throw outcome)))
 
            ;; 6. Compute commit hashes and write metadata
                              (let [;; Vector commit hash
@@ -1284,9 +1284,7 @@
                ;; No storage - just return index with updated address-map
                                  (update-hnsw-index idx {:address-map new-address-map})))
                              (catch Throwable e
-                               (if (:return-errors? opts)
-                                 e
-                                 (throw e)))))]
+                               e)))]
          result-chan))))
 
   (close! [idx]
@@ -1645,17 +1643,6 @@
                            (storage/restore-address-pss vectors-addr-pss-root pss-store))
         vectors-addr-map (or (storage/address-pss-to-map vectors-addr-pss) {})
 
-        ;; Open vector store
-        vs (vectors/open-store* edge-store dim chunk-size crypto-hash?
-                                actual-mmap-path vectors-addr-map
-                                (or branch-vector-count 0)
-                                (:vectors-commit-hash snapshot)
-                                max-nodes
-                                ;; The cache is trusted only if it was stamped
-                                ;; with exactly this commit.
-                                commit-id
-                                {:fetch-width fetch-width})
-
         ;; Create PES and switch to transient mode for initialization
         max-level-int (or max-level 16)
         pes (PersistentEdgeIndex. (int max-nodes) (int max-level-int) (int M) (int M0))
@@ -1693,6 +1680,18 @@
         _ (when deleted-nodes-bitset
             (.setDeletedNodesBitset pes (long-array deleted-nodes-bitset)))
         _ (.asPersistent pes)  ;; Seal after initialization complete
+
+        ;; Open vector store. After the edges, so that a damaged graph is found
+        ;; before there is a mapping to release.
+        vs (vectors/open-store* edge-store dim chunk-size crypto-hash?
+                                actual-mmap-path vectors-addr-map
+                                (or branch-vector-count 0)
+                                (:vectors-commit-hash snapshot)
+                                max-nodes
+                                ;; The cache is trusted only if it was stamped
+                                ;; with exactly this commit.
+                                commit-id
+                                {:fetch-width fetch-width})
 
         ;; Restore metadata PSS
         meta-pss (if metadata-pss-root

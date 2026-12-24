@@ -92,19 +92,23 @@
     "Create a copy-on-write fork with shared structure. O(1) operation.")
 
   (sync! [idx] [idx opts]
-    "Persist to durable storage, creating a commit. Returns updated index.
+    "Persist to durable storage, creating a commit. Returns a channel that
+     delivers the updated index, or a Throwable when something could not be
+     written. There is no commit then; call sync! again to retry.
 
      Options (second arity):
        :parents - explicit parent set (for merge commits with multiple parents)
        :message - commit message string")
 
   (flush! [idx]
-    "Force pending writes to storage without creating a commit.")
+    "Force pending writes to storage without creating a commit. Returns a
+     channel that delivers the updated index, or a Throwable.")
 
   (close! [idx]
     "Close the index and release resources (mmap, file handles).
 
-     Returns a channel that delivers when cleanup is complete. Callers may
+     Returns a channel that closes when cleanup is complete, or delivers a
+     Throwable. Callers may
      ignore it, but implementations must return one: callers do `(a/<!! (close!
      idx))` to be sure the mmap is unmapped before touching the file, and
      `(a/<!! nil)` throws."))

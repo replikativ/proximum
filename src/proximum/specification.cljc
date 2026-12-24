@@ -337,7 +337,7 @@ Example:
     {:args [:=> [:cat VectorIndex] [:async :nil]]
      :ret  [:async :nil]
      :doc  "Close the index and release resources (mmap, caches, stores).
-Returns channel that delivers nil when cleanup completes.
+Returns channel that delivers nil when cleanup completes, or a Throwable.
 Clojure: can ignore return value (fire-and-forget).
 Java: close() blocks until cleanup is complete."
      :impl proximum.protocols/close!
@@ -528,10 +528,13 @@ Example:
     {:args [:=> [:cat VectorIndex [:? :map]] [:async VectorIndex]]
      :ret  [:async VectorIndex]
      :doc  "Persist current state to durable storage, creating a commit.
-Returns channel that delivers updated index when all pending writes complete.
+Returns channel that delivers updated index when all pending writes complete,
+or a Throwable when something could not be written. There is no commit then, and
+calling it again retries.
 
 In Clojure: use <! in go-block or <!! to block.
-In Java: returns CompletableFuture<ProximumVectorStore>."
+In Java: returns CompletableFuture<ProximumVectorStore>, which completes
+exceptionally on failure."
      :impl proximum.protocols/sync!
      :referentially-transparent? false
      :supports-remote? true}
@@ -540,7 +543,7 @@ In Java: returns CompletableFuture<ProximumVectorStore>."
     {:args [:=> [:cat VectorIndex] [:async VectorIndex]]
      :ret  [:async VectorIndex]
      :doc  "Force pending writes to storage without creating commit.
-Returns channel that delivers updated index when writes complete."
+Returns channel that delivers updated index when writes complete, or a Throwable."
      :impl proximum.protocols/flush!
      :referentially-transparent? false
      :supports-remote? false}
@@ -604,7 +607,7 @@ Returns CompactionState wrapper for use during compaction."
     finish-online-compaction!
     {:args [:=> [:cat :any] [:async VectorIndex]]
      :ret  [:async VectorIndex]
-     :doc  "Finish online compaction and return new index (async)."
+     :doc  "Finish online compaction and return new index (async), or a Throwable."
      :impl proximum.compaction/finish-online-compaction!
      :referentially-transparent? false
      :supports-remote? true}

@@ -479,5 +479,9 @@
     (a/go
       (let [synced (a/<! sync-chan)]
         (when-let [close-ch (p/close! source-idx)]
-          (a/<! close-ch))
+          (let [closed (a/<! close-ch)]
+            (when (instance? Throwable closed)
+              (log/warn :proximum/versioning "Could not close the merged source index"
+                        {:branch source-branch :error (ex-message closed)}))))
+        ;; The merged index, or the Throwable that sync! delivered.
         synced))))

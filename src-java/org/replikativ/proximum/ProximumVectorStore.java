@@ -512,10 +512,13 @@ public class ProximumVectorStore implements AutoCloseable {
 
     /**
      * Persist current state to durable storage, creating a commit.
-     * Returns channel that delivers updated index when all pending writes complete.
+     * Returns channel that delivers updated index when all pending writes complete,
+     * or a Throwable when something could not be written. There is no commit then, and
+     * calling it again retries.
      *
      * In Clojure: use <! in go-block or <!! to block.
-     * In Java: returns CompletableFuture<ProximumVectorStore>.
+     * In Java: returns CompletableFuture<ProximumVectorStore>, which completes
+     * exceptionally on failure.
      */
     public CompletableFuture<ProximumVectorStore> sync() {
         ensureInitialized();
@@ -615,7 +618,7 @@ public class ProximumVectorStore implements AutoCloseable {
 
     /**
      * Close the index and release resources (mmap, caches, stores).
-     * Returns channel that delivers nil when cleanup completes.
+     * Returns channel that delivers nil when cleanup completes, or a Throwable.
      * Clojure: can ignore return value (fire-and-forget).
      * Java: close() blocks until cleanup is complete.
      */
@@ -625,8 +628,11 @@ public class ProximumVectorStore implements AutoCloseable {
             Object channel = closeFn.invoke(clojureIndex);
             // Block until cleanup completes
             IFn takeFn = Clojure.var("clojure.core.async", "<!!");
-            takeFn.invoke(channel);
-        } catch (Exception e) {
+            Object result = takeFn.invoke(channel);
+            if (result instanceof Throwable) {
+                throw (Throwable) result;
+            }
+        } catch (Throwable e) {
             throw new RuntimeException("Close failed", e);
         }
     }
@@ -670,7 +676,7 @@ public class ProximumVectorStore implements AutoCloseable {
     }
 
     /**
-     * Finish online compaction and return new index (async).
+     * Finish online compaction and return new index (async), or a Throwable.
      */
     public CompletableFuture<ProximumVectorStore> finishOnlineCompaction(Object arg0) {
         ensureInitialized();
@@ -966,10 +972,13 @@ public class ProximumVectorStore implements AutoCloseable {
 
     /**
      * Persist current state to durable storage, creating a commit.
-     * Returns channel that delivers updated index when all pending writes complete.
+     * Returns channel that delivers updated index when all pending writes complete,
+     * or a Throwable when something could not be written. There is no commit then, and
+     * calling it again retries.
      *
      * In Clojure: use <! in go-block or <!! to block.
-     * In Java: returns CompletableFuture<ProximumVectorStore>.
+     * In Java: returns CompletableFuture<ProximumVectorStore>, which completes
+     * exceptionally on failure.
      */
     public CompletableFuture<ProximumVectorStore> sync(Map<String, Object> opts) {
         ensureInitialized();
@@ -1380,7 +1389,8 @@ public class ProximumVectorStore implements AutoCloseable {
      *
      * @param channel the core.async channel
      * @param converter function to convert the channel result to the desired Java type
-     * @return CompletableFuture that completes when the channel delivers a value
+     * @return CompletableFuture that completes when the channel delivers a value,
+     *         exceptionally when that value is an exception
      */
     @SuppressWarnings("unchecked")
     private static <T> CompletableFuture<T> channelToCompletableFuture(
@@ -1391,8 +1401,15 @@ public class ProximumVectorStore implements AutoCloseable {
                 // Block on background thread, not caller thread
                 IFn takeFn = Clojure.var("clojure.core.async", "<!!");
                 Object result = takeFn.invoke(channel);
+                // A failed operation delivers its exception as a value.
+                if (result instanceof Throwable) {
+                    throw (Throwable) result;
+                }
+                if (result == null) {
+                    throw new IllegalStateException("The operation ended without a result");
+                }
                 return converter.apply(result);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 throw new RuntimeException("Async operation failed", e);
             }
         });
