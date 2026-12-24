@@ -139,6 +139,8 @@
             cleanup-started?    ;; atom: close cleanup launched exactly once
             mmap-resource       ;; ref-counted mapping shared by one linear lineage
             linear-parent       ;; previous logical handle in this mmap lineage
+            expunged            ;; atom: {chunk-id #{vector-index}} erased by
+                                ;; expunge! but still present in the mmap
             ])
 
 (defn- mmap-resource
@@ -321,16 +323,6 @@
         (dotimes [i n-bytes]
           (.put buf (.get src-buf)))))))
 
-(defn- read-chunk-bytes
-  "The bytes of the first `n` vectors of a chunk, from the mmap. The store and
-   the mmap use the same layout."
-  ^bytes [^MappedByteBuffer buf dim chunk-size chunk-id n]
-  (let [data (byte-array (* (long n) (long dim) 4))
-        ^MappedByteBuffer local-buf (.duplicate buf)]
-    (.position local-buf (int (vector-offset (long dim) (* (long chunk-id) (long chunk-size)))))
-    (.get local-buf data)
-    data))
-
 (defn create-store*
   "Internal: Create a new vector store with mmap cache.
    Called only from create-index. All params required."
@@ -362,7 +354,8 @@
               (atom 0)                           ;; active-leases
               (atom false)                       ;; cleanup-started?
               resource
-              nil)]                              ;; linear-parent
+              nil                                ;; linear-parent
+              (atom {}))]                        ;; expunged
       (reset! (:linear-tip resource) vs)
       vs)))
 
@@ -530,15 +523,69 @@
                (atom 0)                       ;; active-leases
                (atom false)                   ;; cleanup-started?
                resource
-               nil)]                          ;; linear-parent
+               nil                            ;; linear-parent
+               (atom {}))]                    ;; expunged
        (reset! (:linear-tip resource) vs)
        vs))))
+(defn- read-chunk-bytes
+  "The bytes of the first `n` vectors of a chunk, from the mmap, with expunged
+   vectors as zeros. The store and the mmap use the same layout."
+  ^bytes [^VectorStore vs cid n]
+  (let [dim (long (:dim vs))
+        first-idx (* (long cid) (long (:chunk-size vs)))
+        end-idx (+ first-idx (long n))
+        ;; Before the mmap: an entry disappears only after its vector has been
+        ;; overwritten there.
+        expunged (get @(:expunged vs) cid)
+        data (byte-array (* (long n) dim 4))
+        ^MappedByteBuffer local-buf (.duplicate ^MappedByteBuffer (:mmap-buf vs))]
+    (.position local-buf (int (vector-offset dim first-idx)))
+    (.get local-buf data)
+    (doseq [idx expunged
+            :let [idx (long idx)]
+            :when (< idx end-idx)]
+      (let [from (* (- idx first-idx) dim 4)]
+        (java.util.Arrays/fill data (int from) (int (+ from (* dim 4))) (byte 0))))
+    data))
+
 (defn- write-chunk-async!
-  "Write the first `n` vectors of a chunk to konserve and track the write."
+  "Write the first `n` vectors of a chunk to konserve, track the write and
+   return it."
   [^VectorStore vs cid addr ^bytes chunk-bytes n]
-  (swap! (:pending-writes vs) conj
-         (writes/start! (:store vs) (chunk-key addr) chunk-bytes
-                        {:chunk-id cid :address addr :vectors n})))
+  (let [write (writes/start! (:store vs) (chunk-key addr) chunk-bytes
+                             {:chunk-id cid :address addr :vectors n})]
+    (swap! (:pending-writes vs) conj write)
+    write))
+
+(defn- write-new-chunk-version!
+  "Write the current content of a chunk under a new address and return the
+   write. Caller must hold lock on vs.
+
+   The content comes from the mmap: append! has written buffered vectors there,
+   next to those an earlier flush persisted. Reading the earlier part back from
+   konserve instead would miss it while its write is still in flight or has
+   failed."
+  [^VectorStore vs cid]
+  (let [chunk-size (long (:chunk-size vs))
+        n (min chunk-size (- (long @(:count-atom vs)) (* (long cid) chunk-size)))
+        chunk-bytes (read-chunk-bytes vs cid n)
+        ;; In merkle mode: address = hash(content)
+        ;; In normal mode: address = random UUID
+        new-addr (if (:crypto-hash? vs)
+                   (hash-chunk chunk-bytes)
+                   (generate-chunk-address))
+        write (write-chunk-async! vs cid new-addr chunk-bytes n)]
+    ;; Track hash (merkle mode only) and update address map (always)
+    (when (:crypto-hash? vs)
+      (swap! (:pending-chunk-hashes vs) conj new-addr))
+    (swap! (:chunk-address-map vs) assoc cid new-addr)
+    write))
+
+(defn- buffered-chunk-id
+  "The chunk that the buffered vectors belong to, or nil without any."
+  [^VectorStore vs]
+  (when-let [buffer (seq @(:write-buffer vs))]
+    (chunk-id (- (long @(:count-atom vs)) (count buffer)) (:chunk-size vs))))
 
 (defn- flush-write-buffer-async!
   "Flush pending vectors to konserve asynchronously.
@@ -551,30 +598,9 @@
    - Computes content hash for each chunk
    - Tracks hashes in pending-chunk-hashes for commit computation"
   [^VectorStore vs]
-  (let [buffer @(:write-buffer vs)]
-    (when (seq buffer)
-      (let [chunk-size (long (:chunk-size vs))
-            crypto-hash? (:crypto-hash? vs)
-            current-count (long @(:count-atom vs))
-            cid (chunk-id (- current-count (count buffer)) chunk-size)
-            n (- current-count (* cid chunk-size))
-            ;; The whole chunk, from the mmap: append! has written the buffered
-            ;; vectors there, next to those an earlier flush persisted. Reading
-            ;; the earlier part back from konserve instead would miss it while
-            ;; its write is still in flight or has failed.
-            chunk-bytes (read-chunk-bytes (:mmap-buf vs) (:dim vs) chunk-size cid n)
-            ;; In merkle mode: address = hash(content)
-            ;; In normal mode: address = random UUID
-            new-addr (if crypto-hash?
-                       (hash-chunk chunk-bytes)
-                       (generate-chunk-address))]
-        (write-chunk-async! vs cid new-addr chunk-bytes n)
-        ;; Track hash (merkle mode only) and update address map (always)
-        (when crypto-hash?
-          (swap! (:pending-chunk-hashes vs) conj new-addr))
-        (swap! (:chunk-address-map vs) assoc cid new-addr)
-        ;; Clear buffer
-        (reset! (:write-buffer vs) [])))))
+  (when-let [cid (buffered-chunk-id vs)]
+    (write-new-chunk-version! vs cid)
+    (reset! (:write-buffer vs) [])))
 
 (defn- retry-failed-writes!
   "Start failed chunk writes again, with the same address and content. A chunk
@@ -588,7 +614,7 @@
       (log/warn :proximum/sync "Retrying a failed vector chunk write"
                 {:chunk-id cid :error (ex-message failure)})
       (write-chunk-async! vs cid addr
-                          (read-chunk-bytes (:mmap-buf vs) (:dim vs) (:chunk-size vs) cid n)
+                          (read-chunk-bytes vs cid n)
                           n))))
 
 (defn flush-async!
@@ -794,6 +820,31 @@
     (swap! (:refs resource) inc))
   resource)
 
+(defn- erase-expunged-from-mmap!
+  "Overwrite the expunged vectors of the linear tip in the mmap once no other
+   handle uses it: an older generation may still contain them. Caller must hold
+   lock on the resource."
+  [^MmapResource resource]
+  (when-let [vs (and (= 1 @(:refs resource)) @(:linear-tip resource))]
+    (let [expunged @(:expunged vs)]
+      (when (seq expunged)
+        (let [^MappedByteBuffer buf (:mmap-buf resource)
+              ^MappedByteBuffer local-buf (.duplicate buf)
+              dim (long (:dim vs))
+              zeros (byte-array (* dim 4))]
+          ;; The file no longer holds the commit it is stamped with. Without
+          ;; this, opening that commit again would trust the file and read the
+          ;; vectors as zeros.
+          (update-header-commit! buf nil)
+          (.force buf 0 HEADER-SIZE)
+          (doseq [idxs (vals expunged)
+                  idx idxs]
+            (.position local-buf (int (vector-offset dim (long idx))))
+            (.put local-buf zeros))
+          ;; Entries added meanwhile stay for the next time; erasing twice is
+          ;; harmless.
+          (compare-and-set! (:expunged vs) expunged {}))))))
+
 (defn- release-mmap-resource!
   [^MmapResource resource]
   (locking resource
@@ -805,7 +856,8 @@
         (.close ^Arena (:arena resource))
         (when @(:delete-on-last? resource)
           (java.nio.file.Files/deleteIfExists
-           (.toPath (File. ^String (:mmap-path resource))))))))
+           (.toPath (File. ^String (:mmap-path resource))))))
+      (erase-expunged-from-mmap! resource)))
   nil)
 
 (defn- nearest-open-linear-parent
@@ -868,12 +920,77 @@
                  (atom 0)
                  (atom false)
                  resource
-                 parent)]
+                 parent
+                 (atom @(:expunged parent)))]
             (reset! (:linear-tip resource) child)
             child)
           (catch Throwable failure
             (release-mmap-resource! resource)
             (throw failure)))))))
+
+(defn inherit-expunged!
+  "Take over what `source` has expunged but its mmap still contains, for a store
+   opened on a copy of that mmap."
+  [^VectorStore vs ^VectorStore source]
+  (reset! (:expunged vs) @(:expunged source))
+  (locking (:mmap-resource vs)
+    (erase-expunged-from-mmap! (:mmap-resource vs)))
+  vs)
+
+(def ^:private EXPUNGE-BATCH
+  "Chunks that expunge! rewrites at a time. All of them are in memory, 6 MB each
+   for 1000 vectors of 1536 dimensions."
+  16)
+
+(defn- erased?
+  "True when a vector is zero in the mmap already."
+  [^VectorStore vs ^MemorySegment zeros idx]
+  (let [segment (.asSlice ^MemorySegment (:mem-segment vs)
+                          (vector-offset (:dim vs) (long idx))
+                          (.byteSize zeros))]
+    (= -1 (.mismatch segment zeros))))
+
+(defn expunge!
+  "Erase the vectors at `idxs` from every chunk of this store: write each chunk
+   that still contains one again, with zeros in their place. The caller must
+   know that nothing reads these vectors any more, i.e. that they are deleted.
+   Blocks until the chunks are written and returns the number of erased vectors.
+
+   Chunks of earlier commits are immutable and keep them until a garbage
+   collection removes those commits. The mmap is shared with the generations this
+   store derives from, so the vectors are overwritten there only once those are
+   closed.
+
+   Throws when a chunk could not be written. The next flush writes it again; to
+   continue with the remaining chunks, call this again."
+  [^VectorStore vs idxs]
+  (let [zeros (MemorySegment/ofArray (byte-array (* (long (:dim vs)) 4)))
+        by-chunk (locking vs
+                   (let [expunged @(:expunged vs)]
+                     (reduce (fn [acc idx]
+                               (let [cid (chunk-id idx (:chunk-size vs))]
+                                 (if (or (contains? (get expunged cid) idx)
+                                         (erased? vs zeros idx))
+                                   acc
+                                   (update acc cid (fnil conj #{}) idx))))
+                             (sorted-map)
+                             idxs)))]
+    (doseq [batch (partition-all EXPUNGE-BATCH by-chunk)]
+      (let [pending (locking vs
+                      (swap! (:expunged vs) #(merge-with into % (into {} batch)))
+                      (mapv (fn [[cid _]]
+                              (let [buffered? (= cid (buffered-chunk-id vs))
+                                    write (write-new-chunk-version! vs cid)]
+                                (when buffered?
+                                  (reset! (:write-buffer vs) []))
+                                write))
+                            batch))
+            outcome (a/<!! (await-writes! vs pending))]
+        (when (instance? Throwable outcome)
+          (throw outcome))))
+    (locking (:mmap-resource vs)
+      (erase-expunged-from-mmap! (:mmap-resource vs)))
+    (transduce (map count) + 0 (vals by-chunk))))
 
 (defn- start-cleanup-if-ready!
   [^VectorStore vs]

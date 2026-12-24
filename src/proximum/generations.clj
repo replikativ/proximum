@@ -346,6 +346,34 @@
     (swap! (:index-atom builder) api/delete id)
     builder))
 
+(defn- deleted-node-ids
+  [index]
+  (-> (.getDeletedNodesBitset ^PersistentEdgeIndex (p/edge-storage index))
+      java.util.BitSet/valueOf
+      .stream
+      .iterator
+      iterator-seq))
+
+(defn expunge-deleted!
+  "Erase the vectors of all deleted entries from a private builder and return
+   the same builder. Call it after the deletes and before `seal!`.
+
+   `delete!` only marks an entry, so its vector stays in the stored chunks. This
+   writes the chunks that still contain a deleted vector again, with zeros in its
+   place. Search results do not change. The first call on an index therefore pays
+   for all deletes so far, later ones only for new deletes. It blocks until the
+   chunks are written.
+
+   Older generations keep the vectors. They are gone from the store once the
+   owner's garbage collector has removed those generations. The local mmap cache
+   is overwritten as soon as the older generations that share it are closed."
+  [^GenerationBuilder builder]
+  (locking builder
+    (ensure-status! (:status builder) :open "expunge-deleted!")
+    (let [index @(:index-atom builder)]
+      (vectors/expunge! (p/vector-storage index) (deleted-node-ids index)))
+    builder))
+
 (defn builder-index
   "Return the builder's private query view.  Intended for diagnostics/tests."
   [^GenerationBuilder builder]
