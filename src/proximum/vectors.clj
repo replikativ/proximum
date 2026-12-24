@@ -978,6 +978,9 @@
   [^VectorStore vs commit-id vector-count]
   (let [^MmapResource resource (:mmap-resource vs)
         ^MappedByteBuffer buf (:mmap-buf vs)]
+    ;; The vectors must reach the disk before the stamp that vouches for them.
+    ;; A copy made for a branch has not been written out by anybody yet.
+    (.force buf)
     (locking resource
       (when-not @(:cleanup-started? vs)
         (update-header-count! buf vector-count)
