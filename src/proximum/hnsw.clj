@@ -1395,16 +1395,17 @@
             vector-count (:vector-count state)
             commit-hash (when-let [ch (:commit-hash vs)] @ch)]
         ;; Open new VectorStore pointing at copied mmap
-        (vectors/open-store* edge-store dim chunk-size crypto-hash?
-                             dst-mmap-path vectors-addr-map
-                             vector-count commit-hash
-                             max-nodes
+        (-> (vectors/open-store* edge-store dim chunk-size crypto-hash?
+                                 dst-mmap-path vectors-addr-map
+                                 vector-count commit-hash
+                                 max-nodes
                              ;; The copy carries the source branch's stamp, and
                              ;; branch! requires a synced source, so it is a
                              ;; faithful prefix of what we are forking from.
                              ;; branch! restamps it with the new branch's commit
                              ;; once that commit exists.
-                             (:commit-id state)))))
+                                 (:commit-id state))
+            (vectors/inherit-expunged! vs)))))
 
   (assemble-forked-index [idx forked-vectors forked-graph new-branch new-commit-id]
     (update-hnsw-index idx {:vectors forked-vectors

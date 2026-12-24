@@ -81,6 +81,15 @@ inserts reduces the partial-chunk cost. Smaller tail chunks, an immutable
 append-overlay with later compaction, and incremental address-PSS updates are
 possible follow-up optimizations; reflinks do not address these costs.
 
+`delete!` marks an entry as deleted and leaves its vector in the stored chunks.
+To erase the vectors as well, call `expunge-deleted!` on the builder before
+`seal!`. It writes every chunk that still contains a deleted vector again, with
+zeros in its place, and does not change search results. The vectors are gone from
+the store once the owner has collected the older generations. The local mmap file
+is overwritten as soon as the older generations that share it are closed. A
+process that crashes leaves its cache files in `:mmap-dir`; delete them as part of
+an erasure.
+
 Do not derive a builder from an old `HnswIndex` handle after mutating one of its
 descendants. Current ordinary index values share their vector writer even though
 their logical graph and metadata roots differ; `begin-generation` detects and
