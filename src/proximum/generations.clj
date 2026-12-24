@@ -226,9 +226,11 @@
   "Create a private, rootless generation builder from index configuration.
 
    Unlike ordinary `create-index`, this does not create a native branch, head,
-   or branch-registry entry.  It does write the store-wide immutable index
-   configuration needed to reopen a sealed generation.  The GC guard is held
-   before that write and remains held until `rooted!` or `discard!`.
+   or branch-registry entry, and no store-wide index configuration: the
+   settings are kept in every sealed generation. One store can therefore hold
+   generations of several indexes with different settings, and `config` is taken
+   as given, not compared with what the store already contains.  The GC guard is
+   held before the first write and remains held until `rooted!` or `discard!`.
 
    Continuing from an existing generation shares its append-only mmap cache
    along one linear chain. Independent historical opens still use private
@@ -248,47 +250,7 @@
       (when-not store-id
         (throw (ex-info "Generation builders require a stable Konserve store id"
                         {:reason :generation-requires-store-id})))
-      (let [existing-config (k/get raw-store :index/config nil {:sync? true})
-            incompatible
-            (when existing-config
-              (seq
-               (keep (fn [[requested-key stored-key]]
-                       (when (and (contains? config requested-key)
-                                  (not= (get config requested-key)
-                                        (get existing-config stored-key)))
-                         {:key requested-key
-                          :requested (get config requested-key)
-                          :stored (get existing-config stored-key)}))
-                     [[:dim :dim]
-                      [:type :index-type]
-                      [:distance :distance]
-                      [:capacity :max-nodes]
-                      [:M :M]
-                      [:max-levels :max-level]
-                      [:chunk-size :chunk-size]
-                      [:crypto-hash? :crypto-hash?]
-                      [:ef-construction :ef-construction]
-                      [:ef-search :ef-search]
-                      [:seed :seed]])))
-            _ (when incompatible
-                (throw (ex-info
-                        "Generation config conflicts with this store's immutable index config"
-                        {:reason :generation-config-conflict
-                         :conflicts (vec incompatible)})))
-            config (cond-> config
-                     existing-config
-                     (merge {:type (:index-type existing-config)
-                             :dim (:dim existing-config)
-                             :distance (:distance existing-config)
-                             :capacity (:max-nodes existing-config)
-                             :M (:M existing-config)
-                             :max-levels (:max-level existing-config)
-                             :chunk-size (:chunk-size existing-config)
-                             :crypto-hash? (:crypto-hash? existing-config)
-                             :ef-construction (:ef-construction existing-config)
-                             :ef-search (:ef-search existing-config)
-                             :seed (:seed existing-config)}))
-            workspace-id (keyword "proximum.generation" (str (random-uuid)))
+      (let [workspace-id (keyword "proximum.generation" (str (random-uuid)))
             token (guard/writing! store-id)]
         (try
           (let [private-index
@@ -507,13 +469,19 @@
              (contains? source :store-config)))))
 
 (defn- source-store-and-storage
-  [source]
+  [source generation-id]
   (if (generation-config? source)
     (let [raw-store (configured-store source)
-          index-config (k/get raw-store :index/config nil {:sync? true})]
+          snapshot (k/get raw-store generation-id nil {:sync? true})
+          _ (when-not snapshot
+              (throw (ex-info "Generation not found"
+                              {:reason :generation-not-found
+                               :generation-id generation-id})))
+          index-config (storage/index-config raw-store snapshot)]
       (when-not index-config
         (throw (ex-info "Proximum index configuration not found"
-                        {:reason :generation-config-not-found})))
+                        {:reason :generation-config-not-found
+                         :generation-id generation-id})))
       [raw-store
        (storage/create-storage raw-store
                                {:cache-size (or (:cache-size source) 10000)
@@ -525,9 +493,10 @@
   "Return the exact Konserve key set needed to restore `generation-id`.
 
    `source` may be an index/generation handle or a config containing `:store`
-   or `:store-config`."
+   or `:store-config`. The store-wide `:index/config` key is only included for
+   generations written before they carried their own settings."
   [source generation-id]
-  (let [[raw-store pss-storage] (source-store-and-storage source)]
+  (let [[raw-store pss-storage] (source-store-and-storage source generation-id)]
     (gc/generation-reachable-keys raw-store pss-storage generation-id)))
 
 (defn- unique-generation-mmap

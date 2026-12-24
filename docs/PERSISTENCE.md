@@ -44,6 +44,20 @@ and `reachable-keys` returns the exact transitive Konserve key set for unified
 GC. A builder holds the store's unreferenced-write guard until `rooted!` or
 `discard!`, including across vector writes that occur before sealing.
 
+Every generation carries its own settings (`:index-config`: dimension, distance,
+capacity and so on), and builders write nothing under a fixed store-wide key. One
+store can therefore hold the generations of several indexes with different
+settings. Generations written by versions before this one read their settings
+from the store's `:index/config` entry, and `reachable-keys` includes that entry
+for them. Native branches are opened by name and still share one store-wide
+`:index/config`, so a store holds native branches of one index only.
+
+Generations may also live in the embedding database's own store. That
+database's garbage collector must then keep `reachable-keys` of every generation
+it still refers to, and it must be the only collector. Proximum's `gc!`,
+`create-index` and `branch!` refuse a store whose `:branches` belong to another
+database.
+
 Linear descendants use distinct logical vector-store handles over one
 reference-counted, append-only mmap. They retain independent vector counts,
 chunk-address roots, pending writes, and close lifetimes, so creating and
@@ -664,6 +678,9 @@ Each commit stores a snapshot in Konserve:
  :branch             :main
  :created-at         #inst "2024-..."
 
+ ;; Settings the index was created with
+ :index-config       {:index-type :hnsw :dim 384 :distance :cosine ...}
+
  ;; PSS roots (UUIDs pointing to tree roots)
  :metadata-pss-root  #uuid "..."
  :external-id-pss-root #uuid "..."
@@ -690,7 +707,8 @@ Loading an index from a commit reverses the process:
 
 ```clojure
 (p/restore-index snapshot edge-store opts)
-;; 1. Read :index/config from store
+;; 1. Take the settings from the snapshot's :index-config
+;;    (older snapshots: the store's :index/config entry)
 ;; 2. Restore PSS instances from roots
 ;; 3. Load vector address-map, open VectorStorage
 ;; 4. Create PEI in transient mode

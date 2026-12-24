@@ -43,6 +43,7 @@
 
    Args:
      index                 - VectorIndex implementation
+     index-config          - Immutable settings the index was created with
      commit-id             - UUID for this commit (merkle hash if crypto-hash? enabled)
      parents               - Set of parent commit IDs
      metadata-pss-root     - PSS root for metadata
@@ -50,7 +51,7 @@
      vectors-addr-pss-root - PSS root for vector chunk addresses
      edges-addr-pss-root   - PSS root for edge chunk addresses
      now                   - Timestamp"
-  [index commit-id parents metadata-pss-root external-id-pss-root
+  [index index-config commit-id parents metadata-pss-root external-id-pss-root
    vectors-addr-pss-root edges-addr-pss-root now]
   (let [graph-state (p/snapshot-graph-state index)
         vs (p/vector-storage index)]
@@ -65,6 +66,11 @@
       :created-at  now
       :updated-at  now
       :branch              (p/current-branch index)
+
+       ;; Immutable settings needed to restore this snapshot. Kept here and not
+       ;; only under the store-wide :index/config, so that a store can hold
+       ;; generations of differently configured indexes.
+      :index-config index-config
 
        ;; Vector state
       :vector-count         (p/vector-count-total index)
@@ -183,9 +189,8 @@
                        :available-branches (k/get edge-store :branches nil {:sync? true})})))
 
     ;; Get index-type from snapshot (new) or config (legacy fallback)
-    (let [config (k/get edge-store :index/config nil {:sync? true})
-          index-type (or (:index-type snapshot)
-                         (:index-type config)
+    (let [index-type (or (:index-type snapshot)
+                         (:index-type (storage/index-config edge-store snapshot))
                          :hnsw)]  ;; Default to :hnsw for backwards compatibility
       ;; Dispatch to type-specific restoration
       (p/restore-index (assoc snapshot :index-type index-type)
@@ -236,9 +241,8 @@
                        :hint "Use (history (load store-config :branch ...)) to enumerate commits"})))
 
     ;; Get index-type from snapshot (new) or config (legacy fallback)
-    (let [config (k/get edge-store :index/config nil {:sync? true})
-          index-type (or (:index-type snapshot)
-                         (:index-type config)
+    (let [index-type (or (:index-type snapshot)
+                         (:index-type (storage/index-config edge-store snapshot))
                          :hnsw)
           snapshot-branch (:branch snapshot)
           actual-branch (or snapshot-branch branch)]

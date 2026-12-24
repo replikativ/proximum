@@ -131,9 +131,9 @@
       (throw (ex-info "Generation not found"
                       {:generation-id generation-id
                        :reason :generation-not-found})))
-    (-> (snapshot-reachable-keys snapshot storage)
-        (conj generation-id)
-        (conj :index/config))))
+    (cond-> (conj (snapshot-reachable-keys snapshot storage) generation-id)
+      ;; Written before snapshots carried their own config.
+      (not (:index-config snapshot)) (conj :index/config))))
 
 ;; -----------------------------------------------------------------------------
 ;; Reachability Analysis
@@ -263,7 +263,10 @@
    sweeping it would have no authoritative root. If detached generations share
    a store with native branches, callers must still supply every retained
    detached id; Proximum cannot infer roots held by another database. Missing
-   generations and reachability traversal failures abort before sweep."
+   generations and reachability traversal failures abort before sweep.
+
+   A store whose `:branches` belong to another database, such as Datahike, is
+   refused: only that database's collector may sweep it."
   ([idx] (gc! idx (java.util.Date. 0)))
   ([idx remove-before] (gc! idx remove-before {}))
   ([idx remove-before {:keys [batch-size generation-ids]
@@ -279,6 +282,7 @@
                              {:reason :gc-invalid-generation-ids
                               :generation-ids (vec invalid-generation-ids)})))
          edge-store (p/raw-storage idx)
+         _ (storage/ensure-native-store! edge-store "gc!")
          storage (p/storage idx)
          store-id (kp/store-id edge-store)
          ;; Guard first, mark second — see above.

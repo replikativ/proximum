@@ -115,6 +115,41 @@
       {PersistentSortedSet {pss-fress/set-tag (pss-fress/root-write-handler)}}  ; pss/set
       pss-fress/write-handlers)}))                                ; pss/leaf + pss/branch
 
+;;; Index Configuration
+
+(defn index-config
+  "The immutable index configuration that belongs to `snapshot`, or nil.
+
+   Every snapshot carries its own `:index-config`, so indexes with different
+   settings can live in one store. Snapshots written before that depend on the
+   single store-wide `:index/config` entry, which native indexes still write."
+  [store snapshot]
+  (or (:index-config snapshot)
+      (k/get store :index/config nil {:sync? true})))
+
+;;; Store Ownership
+
+(defn ensure-native-store!
+  "Refuse an operation that treats `:branches` as Proximum's own registry when
+   the store belongs to another database.
+
+   An embedding owner such as Datahike uses the same key for its own branches.
+   Its records are not Proximum snapshots: collecting from them would delete
+   the whole database, and a native Proximum branch would appear as a branch of
+   the owner. Detached generations (see `proximum.generations`) are safe there,
+   and the owner's collector marks them with `reachable-keys`."
+  [store operation]
+  (doseq [branch (k/get store :branches nil {:sync? true})
+          :let [head (k/get store branch nil {:sync? true})]]
+    ;; A registered branch has no head until its first sync. Every version of
+    ;; Proximum has written :branch-vector-count.
+    (when (and (some? head) (not (contains? head :branch-vector-count)))
+      (throw (ex-info (str operation " is refused: this store belongs to another database")
+                      {:reason :store-owned-by-another-database
+                       :operation operation
+                       :branch branch
+                       :hint "Use proximum.generations here and let the owner's garbage collector mark reachable-keys, or give the index its own store"})))))
+
 ;;; Factory Functions
 
 (defn create-storage

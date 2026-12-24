@@ -380,7 +380,7 @@
   "Internal: Open an existing vector store. All params required.
    Called only from restore-index-from-snapshot and branch!.
 
-   `capacity` is the index's created capacity (:index/config's :max-nodes),
+   `capacity` is the index's created capacity (:max-nodes in its config),
    which is the authority on how large the index may grow - the same value
    restore-index sizes the PersistentEdgeIndex from. Pass nil only when no
    config is available, in which case sizing falls back to the vector count
@@ -422,7 +422,7 @@
              (throw (ex-info "Stored vector count exceeds the index's created capacity"
                              {:vector-count vector-count
                               :capacity (long capacity)
-                              :hint "The snapshot and :index/config disagree; the store looks corrupt or hand-edited"})))
+                              :hint "The snapshot and the index config disagree; the store looks corrupt or hand-edited"})))
          required-capacity (if capacity
                              (long capacity)
                              (+ vector-count extra-capacity))

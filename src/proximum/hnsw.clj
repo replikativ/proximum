@@ -1219,7 +1219,8 @@
                      ;; `:edges-commit-hash` was never stored at all, which is why
                      ;; proximum.audit's recompute could not reproduce an id.
                                          index-for-snapshot (update-hnsw-index idx {:address-map new-address-map})
-                                         base-snapshot (cond-> (writing/build-index-snapshot index-for-snapshot nil parents
+                                         base-snapshot (cond-> (writing/build-index-snapshot index-for-snapshot (:index-config state)
+                                                                                             nil parents
                                                                                              metadata-pss-root external-id-pss-root
                                                                                              vectors-addr-pss-root edges-addr-pss-root
                                                                                              now)
@@ -1391,8 +1392,7 @@
       (vectors/copy-mmap-for-branch! src-mmap-path dst-mmap-path
                                      (:reflink-supported? state))
       ;; Get config for new VectorStore
-      (let [config (k/get edge-store :index/config nil {:sync? true})
-            {:keys [dim chunk-size max-nodes]} config
+      (let [{:keys [dim chunk-size max-nodes]} (:index-config state)
             vectors-addr-map @(:chunk-address-map vs)
             vector-count (:vector-count state)
             commit-hash (when-let [ch (:commit-hash vs)] @ch)]
@@ -1513,10 +1513,14 @@
                       ;; the fact makes later inserts inconsistent with earlier
                       ;; ones.
                       :seed seed}
-        ;; Initialize the store-wide config atomically and refuse drift. `update`
+        ;; A detached index (no native branch) keeps its settings only in the
+        ;; snapshots it seals, so several of them can share one store. Native
+        ;; branches are reopened by name and share one store-wide config:
+        ;; initialize it atomically and refuse drift. `update`
         ;; is intentional: two bootstraps may both observe an empty store, and a
         ;; read followed by `assoc` would let the last incompatible writer win.
-        _ (when base-store
+        _ (when (and base-store register-branch?)
+            (storage/ensure-native-store! base-store "create-index")
             (k/update
              base-store :index/config
              (fn [stored]
@@ -1559,6 +1563,7 @@
       :ml ml
       :max-levels max-levels
       :seed seed
+      :index-config index-config
       :dim dim
       :distance distance
       :distance-type (distance-keyword->type distance)
@@ -1588,8 +1593,8 @@
   [snapshot edge-store {:keys [mmap-dir mmap-path cache-size fetch-width]
                         :or {cache-size 10000
                              fetch-width fetch/default-width}}]
-  (let [;; Read immutable config from :index/config
-        config (k/get edge-store :index/config nil {:sync? true})
+  (let [;; Immutable config: from the snapshot, or :index/config in older stores
+        config (storage/index-config edge-store snapshot)
         {:keys [dim M M0 max-nodes max-level chunk-size distance crypto-hash? seed]} config
         ;; Every field below is required to rebuild the index. Without this
         ;; check a partial config surfaces as an NPE from deep inside the mmap
@@ -1606,8 +1611,8 @@
             (throw (ex-info "Index config is missing or incomplete - cannot restore"
                             {:missing (vec missing)
                              :config config
-                             :hint "The store's :index/config key is absent or was written by an incompatible version"})))
-        ;; Construction parameters, from :index/config where create-index now
+                             :hint "The snapshot has no :index-config and the store's :index/config key is absent or was written by an incompatible version"})))
+        ;; Construction parameters, from the config where create-index now
         ;; records them. Stores written before that derive the same values
         ;; create-index would have computed, so no migration is needed - and
         ;; anything is better than the old behaviour of silently substituting
@@ -1719,6 +1724,15 @@
       :ml restored-ml
       :max-levels max-level
       :seed seed
+      ;; Complete, so that the next snapshot of an index restored from an older
+      ;; store no longer depends on that store's :index/config.
+      :index-config (assoc config
+                           :index-type :hnsw
+                           :max-level max-level-int
+                           :ml restored-ml
+                           :ef-construction restored-ef-construction
+                           :ef-search restored-ef-search
+                           :seed seed)
       :dim dim
       :distance distance
       :distance-type (distance-keyword->type distance)

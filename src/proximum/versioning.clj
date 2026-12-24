@@ -29,6 +29,7 @@
    to provide git-like versioning semantics."
   (:refer-clojure :exclude [parents ancestors reset!])
   (:require [proximum.protocols :as p]
+            [proximum.storage :as storage]
             [proximum.vectors :as vectors]
             [proximum.logging :as log]
             [konserve.core :as k]
@@ -79,6 +80,7 @@
 
   (let [edge-store (p/raw-storage idx)
         current-branch (p/current-branch idx)
+        _ (storage/ensure-native-store! edge-store "branch!")
 
         ;; Check branch doesn't already exist
         existing-branches (k/get edge-store :branches nil {:sync? true})

@@ -132,9 +132,12 @@
                         (when store-config (storage/connect-store-sync store-config))
                         (throw (ex-info "verify-from-cold requires store-config or :store"
                                         {:hint "Pass a Konserve store-config including :id"})))
-         config (k/get edge-store :index/config nil {:sync? true})
-         {:keys [crypto-hash?]} config
-         snapshot (k/get edge-store branch nil {:sync? true})]
+         snapshot (k/get edge-store branch nil {:sync? true})
+         ;; Only crypto-hash commits store an :edges-commit-hash. Checking it as
+         ;; well keeps an altered setting in the snapshot from switching the
+         ;; verification off.
+         crypto-hash? (or (contains? snapshot :edges-commit-hash)
+                          (:crypto-hash? (storage/index-config edge-store snapshot)))]
      (if-not snapshot
        {:valid? false :error :branch-not-found :branch branch}
        (if-not crypto-hash?
