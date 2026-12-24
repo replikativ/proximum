@@ -38,7 +38,12 @@
        ;; Branch: merkle hash of child addresses
        (hasch/uuid (vec (.addresses ^Branch node)))
        ;; Leaf: hash of keys (convert to vec for consistent hashing)
-       (hasch/uuid (vec (.keys ^Leaf node))))
+       (let [ks (vec (.keys ^Leaf node))]
+         ;; An empty leaf has no content of its own. In a store shared with
+         ;; Datahike a plain hash would give it the address of Datahike's empty
+         ;; leaf, which has other tree settings, and each would overwrite the
+         ;; other.
+         (hasch/uuid (if (seq ks) ks [:proximum/empty-leaf]))))
      (UUID/randomUUID)))
   ([]
    (UUID/randomUUID)))
@@ -122,7 +127,7 @@
 
    Every snapshot carries its own `:index-config`, so indexes with different
    settings can live in one store. Snapshots written before that depend on the
-   single store-wide `:index/config` entry, which native indexes still write."
+   single store-wide `:index/config` entry, which native branches still write."
   [store snapshot]
   (or (:index-config snapshot)
       (k/get store :index/config nil {:sync? true})))
@@ -149,6 +154,29 @@
                        :operation operation
                        :branch branch
                        :hint "Use proximum.generations here and let the owner's garbage collector mark reachable-keys, or give the index its own store"})))))
+
+(defn ensure-native-config!
+  "Native branches of one store share one configuration. Record `config` for a
+   store that has none yet, and refuse an index with other settings.
+
+   Only the settings the store has are compared: older versions stored fewer."
+  [store config operation]
+  (k/update store :index/config
+            (fn [stored]
+              (let [conflicting (into #{}
+                                      (keep (fn [[key value]]
+                                              (when (not= value (get config key))
+                                                key)))
+                                      stored)]
+                (when (seq conflicting)
+                  (throw (ex-info (str operation " conflicts with this store's immutable index config")
+                                  {:reason :index-config-conflict
+                                   :operation operation
+                                   :stored stored
+                                   :requested config
+                                   :conflicting-keys conflicting})))
+                (or stored config)))
+            {:sync? true}))
 
 ;;; Factory Functions
 

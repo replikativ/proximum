@@ -49,13 +49,14 @@ capacity and so on), and builders write nothing under a fixed store-wide key. On
 store can therefore hold the generations of several indexes with different
 settings. Generations written by versions before this one read their settings
 from the store's `:index/config` entry, and `reachable-keys` includes that entry
-for them. Native branches are opened by name and still share one store-wide
+for them. A store that has this entry keeps to one configuration, because older
+versions apply it to every generation they open. Native branches are opened by name and still share one store-wide
 `:index/config`, so a store holds native branches of one index only.
 
 Generations may also live in the embedding database's own store. That
 database's garbage collector must then keep `reachable-keys` of every generation
 it still refers to, and it must be the only collector. Proximum's `gc!`,
-`create-index`, `branch!` and `delete-branch!` refuse a store whose `:branches`
+`create-index`, `branch!`, `delete-branch!` and `reset!` refuse a store whose `:branches`
 belong to another database.
 
 Linear descendants use distinct logical vector-store handles over one

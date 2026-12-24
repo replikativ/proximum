@@ -1502,7 +1502,7 @@
                       :max-level max-level-int
                       :chunk-size chunk-size
                       :distance distance
-                      :crypto-hash? crypto-hash?
+                      :crypto-hash? (boolean crypto-hash?)
                       ;; Construction parameters belong here, not in the branch
                       ;; snapshot: they are immutable for the life of the index
                       ;; and every insert depends on them.

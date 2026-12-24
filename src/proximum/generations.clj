@@ -228,9 +228,11 @@
    Unlike ordinary `create-index`, this does not create a native branch, head,
    or branch-registry entry, and no store-wide index configuration: the
    settings are kept in every sealed generation. One store can therefore hold
-   generations of several indexes with different settings, and `config` is taken
-   as given, not compared with what the store already contains.  The GC guard is
-   held before the first write and remains held until `rooted!` or `discard!`.
+   generations of several indexes with different settings.  The exception is a
+   store that already has a store-wide configuration, from native branches or an
+   older version: `config` must then agree with it, and settings it leaves out
+   are taken from it.  The GC guard is held before the first write and remains
+   held until `rooted!` or `discard!`.
 
    Continuing from an existing generation shares its append-only mmap cache
    along one linear chain. Independent historical opens still use private
@@ -250,7 +252,51 @@
       (when-not store-id
         (throw (ex-info "Generation builders require a stable Konserve store id"
                         {:reason :generation-requires-store-id})))
-      (let [workspace-id (keyword "proximum.generation" (str (random-uuid)))
+      ;; A store with a store-wide config (native branches, or generations of an
+      ;; older version) holds one configuration only: older versions apply that
+      ;; entry to every generation they open, so a different one would be read
+      ;; with the wrong distance or dimension without an error.
+      (let [existing-config (k/get raw-store :index/config nil {:sync? true})
+            incompatible
+            (when existing-config
+              (seq
+               (keep (fn [[requested-key stored-key]]
+                       (when (and (contains? config requested-key)
+                                  (not= (get config requested-key)
+                                        (get existing-config stored-key)))
+                         {:key requested-key
+                          :requested (get config requested-key)
+                          :stored (get existing-config stored-key)}))
+                     [[:dim :dim]
+                      [:type :index-type]
+                      [:distance :distance]
+                      [:capacity :max-nodes]
+                      [:M :M]
+                      [:max-levels :max-level]
+                      [:chunk-size :chunk-size]
+                      [:crypto-hash? :crypto-hash?]
+                      [:ef-construction :ef-construction]
+                      [:ef-search :ef-search]
+                      [:seed :seed]])))
+            _ (when incompatible
+                (throw (ex-info
+                        "Generation config conflicts with this store's immutable index config"
+                        {:reason :generation-config-conflict
+                         :conflicts (vec incompatible)})))
+            config (cond-> config
+                     existing-config
+                     (merge {:type (:index-type existing-config)
+                             :dim (:dim existing-config)
+                             :distance (:distance existing-config)
+                             :capacity (:max-nodes existing-config)
+                             :M (:M existing-config)
+                             :max-levels (:max-level existing-config)
+                             :chunk-size (:chunk-size existing-config)
+                             :crypto-hash? (:crypto-hash? existing-config)
+                             :ef-construction (:ef-construction existing-config)
+                             :ef-search (:ef-search existing-config)
+                             :seed (:seed existing-config)}))
+            workspace-id (keyword "proximum.generation" (str (random-uuid)))
             token (guard/writing! store-id)]
         (try
           (let [private-index
@@ -506,7 +552,8 @@
 (defn open-generation
   "Open an exact immutable generation by id, never through a branch head.
 
-  `source` supplies the store and immutable index configuration.  Every open
+  `source` supplies the store and the mmap directory; the index settings come
+  from the generation itself.  Every open
   receives a distinct mmap cache, so unrelated historical views cannot rewrite
   each other's local bytes. `retain-generation-view` creates another logical
   owner of one already-open read handle without copying that cache."

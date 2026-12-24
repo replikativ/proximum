@@ -2,6 +2,7 @@
   (:require [clojure.core.async :as a]
             [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
+            [hasch.core :as hasch]
             [konserve.core :as k]
             [konserve.gc-guard :as guard]
             [konserve.protocols :as kp]
@@ -181,10 +182,18 @@
           (a/<!! (generations/discard! builder)))
         (delete-tree! dir)))))
 
-(defn- seal-one! [config id vector]
+(defn- seal-all! [config entries]
   (let [builder (generations/begin-generation-from-config config)]
-    (generations/put! builder id (float-array vector))
+    (doseq [[id vector] entries]
+      (generations/put! builder id (float-array vector)))
     (generations/rooted! (generations/seal! builder))))
+
+(defn- seal-one! [config id vector]
+  (seal-all! config [[id vector]]))
+
+(defn- reason [f]
+  (try (f) nil
+       (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))
 
 (deftest differently-configured-generations-share-one-store
   (doseq [crypto-hash? [false true]]
@@ -196,8 +205,12 @@
                   :store raw-store :mmap-dir dir}
             config-a (assoc base :dim 2 :distance :euclidean)
             config-b (assoc base :dim 3 :distance :cosine :M 8 :seed 7)
-            sealed-a (seal-one! config-a :a [1.0 0.0])
-            sealed-b (seal-one! config-b :b [0.0 2.0 0.0])
+            entries-a {:a [1.0 0.0] :a1 [0.0 1.0] :a2 [1.0 1.0] :a3 [2.0 1.0]}
+            entries-b {:b [0.0 1.0 0.0] :b1 [1.0 0.0 0.0]
+                       :b2 [0.0 0.0 1.0] :b3 [0.0 0.6 0.8]}
+            sealed-a (seal-all! config-a entries-a)
+            ;; A cosine index stores unit vectors.
+            sealed-b (seal-all! config-b (assoc entries-b :b [0.0 2.0 0.0]))
             id-a (generations/generation-id sealed-a)
             id-b (generations/generation-id sealed-b)]
         (a/<!! (generations/close-view! sealed-a))
@@ -210,14 +223,13 @@
                 b-view (generations/open-generation source id-b)]
             (try
               (is (= [1.0 0.0] (vec (core/get-vector (:index a-view) :a))))
-              (is (= [0.0 1.0 0.0] (vec (core/get-vector (:index b-view) :b)))
-                  "a cosine index stores unit vectors")
+              (is (= [0.0 1.0 0.0] (vec (core/get-vector (:index b-view) :b))))
               (is (= [:b] (mapv :id (core/search (:index b-view)
                                                  (float-array [0.0 1.0 0.0]) 1))))
 
               (testing "a descendant keeps the settings of its own source"
                 (let [builder (generations/begin-generation (:index b-view))
-                      _ (generations/put! builder :b2 (float-array [1.0 0.0 0.0]))
+                      _ (generations/put! builder :b4 (float-array [0.6 0.8 0.0]))
                       sealed (generations/rooted! (generations/seal! builder))
                       snapshot (fn [id] (k/get raw-store id nil {:sync? true}))]
                   (try
@@ -230,7 +242,7 @@
                 (a/<!! (generations/close-view! b-view)))))
 
           (testing "each generation restores from exactly its reachable keys"
-            (doseq [[id value] [[id-a [:a [1.0 0.0]]] [id-b [:b [0.0 1.0 0.0]]]]]
+            (doseq [[id entries] [[id-a entries-a] [id-b entries-b]]]
               (let [copy (k/create-store {:backend :memory :id (random-uuid)}
                                          {:sync? true})]
                 (doseq [key (generations/reachable-keys {:store raw-store} id)]
@@ -239,12 +251,63 @@
                 (let [view (generations/open-generation
                             {:store copy :mmap-dir dir} id)]
                   (try
-                    (is (= (second value)
-                           (vec (core/get-vector (:index view) (first value)))))
+                    ;; Search needs the edge chunks, lookup the vector chunks
+                    ;; and both metadata trees.
+                    (doseq [[external-id vector] entries]
+                      (is (= (mapv float vector)
+                             (vec (core/get-vector (:index view) external-id))))
+                      (is (= (set (keys entries))
+                             (set (map :id (core/search (:index view)
+                                                        (float-array vector)
+                                                        (count entries)))))))
                     (finally
                       (a/<!! (generations/close-view! view))))))))
           (finally
             (delete-tree! dir)))))))
+
+(deftest native-branches-of-one-store-share-one-config
+  (let [dir (temp-dir)
+        raw-store (k/create-store {:backend :memory :id (random-uuid)}
+                                  {:sync? true})
+        base {:type :hnsw :capacity 32 :store raw-store :mmap-dir dir}
+        sealed-2 (seal-one! (assoc base :dim 2) :a [1.0 0.0])
+        sealed-3 (seal-one! (assoc base :dim 3) :b [1.0 0.0 0.0])
+        branch* (atom nil)]
+    (try
+      (reset! branch* (core/branch! (generations/generation-index sealed-2) :feature))
+      (is (= 2 (:dim (k/get raw-store :index/config nil {:sync? true})))
+          "the first native branch records its settings")
+      (is (= :index-config-conflict
+             (reason #(core/branch! (generations/generation-index sealed-3) :other))))
+      (is (= :index-config-conflict
+             (reason #(core/reset! @branch* (generations/generation-id sealed-3)))))
+      (is (= #{:feature} (k/get raw-store :branches nil {:sync? true})))
+      (is (= 2 (:dim (:index-config (k/get raw-store :feature nil {:sync? true})))))
+      (finally
+        (some-> @branch* p/close! a/<!!)
+        (a/<!! (generations/close-view! sealed-2))
+        (a/<!! (generations/close-view! sealed-3))
+        (delete-tree! dir)))))
+
+(deftest an-empty-crypto-generation-does-not-replace-datahikes-empty-leaf
+  (let [dir (temp-dir)
+        raw-store (k/create-store {:backend :memory :id (random-uuid)}
+                                  {:sync? true})
+        ;; Datahike's address of an empty leaf with :crypto-hash?.
+        address (hasch/uuid [])
+        builder (do (k/assoc raw-store address :datahike-leaf {:sync? true})
+                    (generations/begin-generation-from-config
+                     {:type :hnsw :dim 2 :capacity 32 :crypto-hash? true
+                      :store raw-store :mmap-dir dir}))
+        sealed (generations/rooted! (generations/seal! builder))]
+    (try
+      (is (= :datahike-leaf (k/get raw-store address nil {:sync? true})))
+      (is (not (contains? (generations/reachable-keys
+                           {:store raw-store} (generations/generation-id sealed))
+                          address)))
+      (finally
+        (a/<!! (generations/close-view! sealed))
+        (delete-tree! dir)))))
 
 (deftest a-store-of-another-database-keeps-its-data
   (let [dir (temp-dir)
@@ -259,10 +322,7 @@
             (k/assoc raw-store key value {:sync? true}))
         sealed (seal-one! config :a [1.0 0.0])
         index (generations/generation-index sealed)
-        refusal (fn [f]
-                  (try (f) nil
-                       (catch clojure.lang.ExceptionInfo e
-                         (:reason (ex-data e)))))]
+        generation-id (generations/generation-id sealed)]
     (try
       (doseq [[operation f]
               {"gc!" #(core/gc! index (java.util.Date. 0)
@@ -270,8 +330,9 @@
                                  #{(generations/generation-id sealed)}})
                "create-index" #(core/create-index config)
                "branch!" #(core/branch! index :feature)
-               "delete-branch!" #(core/delete-branch! index :db)}]
-        (is (= :store-owned-by-another-database (refusal f)) operation))
+               "delete-branch!" #(core/delete-branch! index :db)
+               "reset!" #(core/reset! index generation-id)}]
+        (is (= :store-owned-by-another-database (reason f)) operation))
       (is (nil? (k/get raw-store :index/config nil {:sync? true})))
       (doseq [[key value] owner]
         (is (= value (k/get raw-store key nil {:sync? true}))))
@@ -296,6 +357,10 @@
                {:sync? true})
       (k/assoc raw-store id (dissoc snapshot :index-config) {:sync? true})
       (is (contains? (generations/reachable-keys source id) :index/config))
+      (testing "older versions would open a different configuration with this one"
+        (is (= :generation-config-conflict
+               (reason #(generations/begin-generation-from-config
+                         (assoc source :type :hnsw :dim 2 :distance :cosine))))))
       (let [view (generations/open-generation source id)
             builder (generations/begin-generation (:index view))
             _ (generations/put! builder :b (float-array [0.0 1.0]))
@@ -314,8 +379,7 @@
       (testing "a generation without any settings is refused"
         (k/dissoc raw-store :index/config {:sync? true})
         (is (= :generation-config-not-found
-               (try (generations/reachable-keys source id) nil
-                    (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))
+               (reason #(generations/reachable-keys source id)))))
       (finally
         (delete-tree! dir)))))
 
