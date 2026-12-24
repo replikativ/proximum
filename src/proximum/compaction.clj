@@ -643,12 +643,17 @@
     ([state opts]
     ;; Sync delegates to source during compaction - returns channel
      (a/go
-       (with-source state (a/<! (p/sync! (.-source-idx state) opts))))))
+       (try
+         (with-source state (a/<! (p/sync! (.-source-idx state) opts)))
+         ;; sync! can also throw before it returns its channel.
+         (catch Throwable failure failure)))))
 
   (flush! [state]
     ;; Flush delegates to source during compaction - returns channel
     (a/go
-      (with-source state (a/<! (p/flush! (.-source-idx state))))))
+      (try
+        (with-source state (a/<! (p/flush! (.-source-idx state))))
+        (catch Throwable failure failure))))
 
   (close! [state]
     ;; Cancel copy if still running, close both indices.

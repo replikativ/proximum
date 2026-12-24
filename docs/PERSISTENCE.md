@@ -86,9 +86,15 @@ To erase the vectors as well, call `expunge-deleted!` on the builder before
 `seal!`. It writes every chunk that still contains a deleted vector again, with
 zeros in its place, and does not change search results. The vectors are gone from
 the store once the owner has collected the older generations. The local mmap file
-is overwritten as soon as the older generations that share it are closed. A
-process that crashes leaves its cache files in `:mmap-dir`; delete them as part of
-an erasure.
+is overwritten once the older generations that share it are closed. The cache file
+of a native branch keeps what the branch itself still contains, until the branch
+is deleted or opened again after a later commit. A process that crashes leaves its
+cache files in `:mmap-dir`; delete them as part of an erasure.
+
+Within a process, one index and the generations derived from it have an mmap file
+to themselves. Opening a branch a second time while its file is in use loads the
+vectors into a private file next to it, which is deleted when that index is
+closed. Two processes must not use the same `:mmap-dir`.
 
 Do not derive a builder from an old `HnswIndex` handle after mutating one of its
 descendants. Current ordinary index values share their vector writer even though
@@ -458,7 +464,9 @@ This provides:
 
 ### Reflink Support for Branching
 
-When creating a branch, VectorStorage copies the mmap file:
+When creating a branch, VectorStorage copies the mmap file. If the source still
+has expunged vectors in its file, or belongs to another commit, the chunks are
+loaded from Konserve over the copy:
 
 ```clojure
 (copy-mmap-for-branch! src-path dst-path reflink-supported?)
@@ -665,7 +673,7 @@ Cost breakdown:
 (p/sync! idx)
 ;; 1. Flush vector write buffer to Konserve (async)
 ;; 2. Flush dirty edge chunks to Konserve (async)
-;; 3. Force mmap to disk, update header count
+;; 3. Force mmap to disk
 ;; 4. Wait for all pending Konserve writes
 ;; 5. Compute commit hashes (if crypto-hash? enabled)
 ;; 6. Store PSS roots:
@@ -675,7 +683,8 @@ Cost breakdown:
 ;;    - edges-addr-pss-root
 ;; 7. Write commit entry with snapshot
 ;; 8. Update branch head
-;; 9. Return updated index with new commit-id
+;; 9. Stamp the mmap header with the commit and its vector count
+;; 10. Return updated index with new commit-id
 ```
 
 ### Snapshot Structure

@@ -1029,7 +1029,7 @@
     (let [vs (.-vectors idx)
           edge-store (:edge-store (.-state idx))
           pes (.-pes-edges idx)
-          vec-writes (vectors/flush-async! vs)
+          vec-writes (:writes (vectors/flush-async! vs))
           flushed-positions (atom nil)
           new-address-map
           (if edge-store
@@ -1110,7 +1110,11 @@
                                            "branch! BEFORE writing to commit this work somewhere of its own.")})))
 
            ;; 1. Fire async flush for vectors
-           vec-writes (vectors/flush-async! vs)
+           ;; The commit refers to exactly what is captured here. Inserts may
+           ;; go on while the writes below are awaited.
+           {vec-writes :writes vectors-addr-map :address-map
+            vec-chunk-hashes :chunk-hashes synced-vector-count :vector-count}
+           (vectors/flush-async! vs)
 
            ;; 2. Fire async flush for edges (COW: generates new storage addresses)
            edges-async-result
@@ -1125,10 +1129,8 @@
                                (:address-map edges-async-result))
                              (:address-map state))
 
-           ;; 3. Force mmap to disk and update header count
+           ;; 3. Force mmap to disk
            _ (when-let [mmap-buf (:mmap-buf vs)]
-               (.force ^java.nio.MappedByteBuffer mmap-buf)
-               (vectors/update-header-count! mmap-buf (vectors/count-vectors vs))
                (.force ^java.nio.MappedByteBuffer mmap-buf))
 
            ;; Capture writes to wait for
@@ -1147,29 +1149,17 @@
 
            ;; 6. Compute commit hashes and write metadata
                              (let [;; Vector commit hash
-                                   vectors-pending-hashes (when crypto-hash? @(:pending-chunk-hashes vs))
-                                   vectors-parent-hash (when crypto-hash? @(:commit-hash vs))
-                                   vectors-commit-hash (when (and crypto-hash? (seq vectors-pending-hashes))
-                                                         (vectors/hash-commit vectors-parent-hash vectors-pending-hashes))
+                                   final-vectors-hash (vectors/commit-chunk-hashes! vs vec-chunk-hashes)
 
                  ;; Edge commit hash (from async result)
                                    edges-chunk-hashes (when crypto-hash? (:chunk-hashes edges-async-result))
                                    edges-commit-hash (when (and crypto-hash? (seq edges-chunk-hashes))
-                                                       (edges/hash-commit nil edges-chunk-hashes))
+                                                       (edges/hash-commit nil edges-chunk-hashes))]
 
                  ;; Combined index commit hash is NOT computed here any more: it now
                  ;; covers the commit snapshot, which does not exist yet. Only its
                  ;; chunk-hash inputs are gathered here; the id is derived below,
                  ;; once there is a snapshot to hash.
-                                   final-vectors-hash (or vectors-commit-hash vectors-parent-hash)]
-
-             ;; Update vectors commit-hash atom and atomically remove processed hashes
-                               (when crypto-hash?
-                                 (when vectors-commit-hash
-                                   (reset! (:commit-hash vs) vectors-commit-hash))
-               ;; Atomic removal: drop only the hashes we processed, keep any new ones
-                                 (swap! (:pending-chunk-hashes vs)
-                                        #(vec (drop (count vectors-pending-hashes) %))))
 
              ;; 7. Store all PSS structures and create commit
                                (if-let [store (:storage state)]
@@ -1189,7 +1179,6 @@
                                          external-id-pss-root (pss/store (:external-id-index state) store)
 
                      ;; Convert vectors address map to PSS and store
-                                         vectors-addr-map @(:chunk-address-map vs)
                                          vectors-addr-pss (storage/map-to-address-pss vectors-addr-map store)
                                          vectors-addr-pss-root (storage/store-address-pss! vectors-addr-pss store)
 
@@ -1246,9 +1235,7 @@
                  ;; by another store or by a lineage since rewound. Only after
                  ;; write-commit!: a stamp for a commit that never landed would
                  ;; claim the file matches a branch state that does not exist.
-                                     (when-let [mmap-buf (:mmap-buf vs)]
-                                       (vectors/update-header-commit! mmap-buf commit-id)
-                                       (.force ^java.nio.MappedByteBuffer mmap-buf))
+                                     (vectors/stamp-commit! vs commit-id synced-vector-count)
 
                  ;; Only now are these chunks durably referenced: the blobs land
                  ;; earlier, but the address map that points at them is part of
@@ -1386,26 +1373,26 @@
       ;; Force mmap to disk before copying
       (when-let [mmap-buf (:mmap-buf vs)]
         (.force ^java.nio.MappedByteBuffer mmap-buf))
-      ;; Copy mmap file
-      (vectors/copy-mmap-for-branch! src-mmap-path dst-mmap-path
-                                     (:reflink-supported? state))
       ;; Get config for new VectorStore
       (let [{:keys [dim chunk-size max-nodes]} (:index-config state)
             vectors-addr-map @(:chunk-address-map vs)
             vector-count (:vector-count state)
             commit-hash (when-let [ch (:commit-hash vs)] @ch)]
-        ;; Open new VectorStore pointing at copied mmap
-        (-> (vectors/open-store* edge-store dim chunk-size crypto-hash?
-                                 dst-mmap-path vectors-addr-map
-                                 vector-count commit-hash
-                                 max-nodes
+        ;; Open a new VectorStore on a copy of the mmap
+        (vectors/open-store* edge-store dim chunk-size crypto-hash?
+                             dst-mmap-path vectors-addr-map
+                             vector-count commit-hash
+                             max-nodes
                              ;; The copy carries the source branch's stamp, and
                              ;; branch! requires a synced source, so it is a
                              ;; faithful prefix of what we are forking from.
                              ;; branch! restamps it with the new branch's commit
-                             ;; once that commit exists.
-                                 (:commit-id state))
-            (vectors/inherit-expunged! vs)))))
+                             ;; once that commit exists. A source with vectors
+                             ;; still to be erased from its mmap has no stamp;
+                             ;; the chunks are then loaded from konserve.
+                             (:commit-id state)
+                             {:copy-from {:path src-mmap-path
+                                          :reflink? (:reflink-supported? state)}}))))
 
   (assemble-forked-index [idx forked-vectors forked-graph new-branch new-commit-id]
     (update-hnsw-index idx {:vectors forked-vectors
