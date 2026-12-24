@@ -366,7 +366,11 @@
 
    Older generations keep the vectors. They are gone from the store once the
    owner's garbage collector has removed those generations. The local mmap cache
-   is overwritten as soon as the older generations that share it are closed."
+   is overwritten once the older generations that share it are closed; the cache
+   of a native branch keeps what the branch itself still contains.
+
+   Index values that `builder-index` returned before the deletes must no longer
+   be searched: they would read the zeros."
   [^GenerationBuilder builder]
   (locking builder
     (ensure-status! (:status builder) :open "expunge-deleted!")
@@ -668,7 +672,9 @@
 (defn discard!
   "Abandon a builder or an unrooted sealed generation and release its guard.
 
-   Immutable objects already written remain harmless garbage for the next GC."
+   Immutable objects already written remain harmless garbage for the next GC.
+   Returns a channel that closes when done. A failure while closing is ignored:
+   it concerns the abandoned work."
   [generation]
   (locking generation
     (let [status (:status generation)

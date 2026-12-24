@@ -8,7 +8,8 @@
             [proximum.crypto :as crypto]
             [proximum.generations :as generations]
             [proximum.protocols :as p]
-            [proximum.vectors :as vectors])
+            [proximum.vectors :as vectors]
+            [proximum.writing :as writing])
   (:import [java.nio ByteBuffer ByteOrder]
            [java.nio.file Files]
            [java.util Arrays]))
@@ -280,7 +281,7 @@
         original k/assoc
         writes (atom 0)]
     (try
-      (is (nil? (:reason (ex-data (a/<!! (p/flush! (generations/builder-index builder)))))))
+      (is (not (instance? Throwable (a/<!! (p/flush! (generations/builder-index builder))))))
       (doseq [i gone] (generations/delete! builder i))
       (is (= :chunk-write-failed
              (try
@@ -301,6 +302,183 @@
         (close! sealed))
       (finally
         (delete-tree! dir)))))
+
+(defn- readable
+  "Which of `ids` an index reads back with their own vector."
+  [index ids]
+  (into #{} (filter #(= (vec (vector-of %)) (vec (core/get-vector index %)))) ids))
+
+(defn- native-index [store dir n]
+  (a/<!! (p/sync! (reduce #(core/insert %1 (vector-of %2) %2)
+                          (core/create-index (config store dir))
+                          (range n)))))
+
+(deftest a-second-handle-on-a-branch-keeps-its-vectors
+  (testing "erased by an expunge"
+    (let [dir (temp-dir)
+          store (memory-store)
+          native (native-index store dir 15)
+          builder (generations/begin-generation native)
+          _ (a/<!! (p/close! native))
+          again (core/load nil :store store :mmap-dir dir)]
+      (try
+        (doseq [i [2 12]] (generations/delete! builder i))
+        (generations/expunge-deleted! builder)
+        (is (= (set (range 15)) (readable again (range 15))))
+        (is (= 2 (:id (first (core/search again (vector-of 2) 1)))))
+        ;; Vector 12 is in the partial chunk, which this writes again.
+        (let [synced (a/<!! (p/sync! (core/insert again (vector-of 15) 15)))]
+          (is (= (set (range 16))
+                 (ids-in-generation store (p/current-commit synced) (range 16))))
+          (a/<!! (p/close! synced)))
+        (finally
+          (a/<!! (generations/discard! builder))
+          (delete-tree! dir)))))
+  (testing "erased when the first handle closes"
+    (let [dir (temp-dir)
+          store (memory-store)
+          native (native-index store dir 15)
+          builder (generations/begin-generation native)]
+      (try
+        (generations/expunge-deleted! (generations/delete! builder 2))
+        (let [again (core/load nil :store store :mmap-dir dir)
+              _ (a/<!! (p/close! native))
+              _ (is (= (set (range 15)) (readable again (range 15))))
+              sealed (seal! (generations/expunge-deleted!
+                             (generations/delete! (generations/begin-generation again) 2)))]
+          (is (= (disj (set (range 15)) 2)
+                 (ids-in-generation store (generations/generation-id sealed) (range 15))))
+          (close! sealed)
+          (a/<!! (p/close! again)))
+        (finally
+          (a/<!! (generations/discard! builder))
+          (delete-tree! dir))))))
+
+(deftest reopening-a-branch-does-not-bring-a-vector-back
+  (let [dir (temp-dir)
+        store (memory-store)
+        native (native-index store dir 5)
+        first-gen (seal! (generations/expunge-deleted!
+                          (generations/delete! (generations/begin-generation native) 2)))]
+    (try
+      (a/<!! (p/close! native))
+      (a/<!! (p/close! (core/load nil :store store :mmap-dir dir)))
+      (let [second-gen (seal! (generations/put!
+                               (generations/begin-generation
+                                (generations/generation-index first-gen))
+                               7 (vector-of 7)))]
+        (is (= #{0 1 3 4 7}
+               (ids-in-generation store (generations/generation-id second-gen) (range 10))))
+        (close! first-gen second-gen))
+      (finally
+        (delete-tree! dir)))))
+
+(deftest mmap-files-are-given-back
+  (let [dir (temp-dir)
+        store (memory-store)
+        path (vectors/branch-mmap-path dir :main)
+        path-of #(:mmap-path (p/vector-storage %))
+        files #(set (map str (.listFiles (io/file dir))))
+        native (native-index store dir 5)
+        again (core/load nil :store store :mmap-dir dir)
+        ;; Another store with an index of its own in the same directory.
+        foreign (native-index (memory-store) dir 7)]
+    (try
+      (is (= 3 (count (into #{path} (map path-of) [native again foreign]))))
+      (is (= (set (range 5)) (readable native (range 5)) (readable again (range 5))))
+      (doseq [idx [again foreign native]] (a/<!! (p/close! idx)))
+      (is (= #{path} (files)) "private files are deleted, the branch file stays")
+      (let [next-handle (core/load nil :store store :mmap-dir dir)]
+        (is (= path (path-of next-handle)))
+        (a/<!! (p/close! next-handle)))
+      (testing "also when opening fails"
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (vectors/open-store* store dim 10 false path {0 (random-uuid)}
+                                          5 nil 200 (random-uuid))))
+        (let [next-handle (core/load nil :store store :mmap-dir dir)]
+          (is (= path (path-of next-handle)))
+          (a/<!! (p/close! next-handle))))
+      (finally
+        (delete-tree! dir)))))
+
+(deftest closing-an-older-generation-while-branching
+  (let [dir (temp-dir)
+        store (memory-store)
+        first-gen (seal! (put-range! (generations/begin-generation-from-config
+                                      (config store dir))
+                                     0 15))
+        second-gen (seal! (generations/expunge-deleted!
+                           (generations/delete!
+                            (generations/begin-generation
+                             (generations/generation-index first-gen))
+                            2)))
+        original vectors/copy-mmap-for-branch!
+        branch (with-redefs [vectors/copy-mmap-for-branch!
+                             (fn [& args]
+                               (let [result (apply original args)]
+                                 (close! first-gen)
+                                 result))]
+                 (core/branch! (generations/generation-index second-gen) :feature))]
+    (try
+      (is (= (disj (set (range 15)) 2)
+             (ids-in-file (vectors/branch-mmap-path dir :feature) (range 15))))
+      (finally
+        (a/<!! (p/close! branch))
+        (close! second-gen)
+        (delete-tree! dir)))))
+
+(deftest a-late-sync-does-not-vouch-for-an-erased-file
+  (let [dir (temp-dir)
+        store (memory-store)
+        native (native-index store dir 15)
+        builder (generations/begin-generation native)
+        release (java.util.concurrent.CountDownLatch. 1)
+        original writing/write-commit!]
+    (try
+      (generations/expunge-deleted! (generations/delete! builder 2))
+      (with-redefs [writing/write-commit! (fn [& args]
+                                            (.await release)
+                                            (apply original args))]
+        (let [changed (core/delete native 9)
+              syncing (p/sync! changed)]
+          ;; Nobody but the builder uses the file afterwards, so 2 is erased.
+          (is (nil? (a/<!! (p/close! changed))))
+          (.countDown release)
+          (is (not (instance? Throwable (a/<!! syncing))))))
+      (a/<!! (generations/discard! builder))
+      (let [reopened (core/load nil :store store :mmap-dir dir)]
+        (is (contains? (readable reopened [2]) 2))
+        (a/<!! (p/close! reopened)))
+      (finally
+        (.countDown release)
+        (delete-tree! dir)))))
+
+(deftest an-error-while-expunging-forgets-nothing
+  (doseq [crypto? [false true]]
+    (testing (str "crypto-hash? " crypto?)
+      (let [dir (temp-dir)
+            store (memory-store)
+            builder (put-range! (generations/begin-generation-from-config
+                                 (config store dir :crypto-hash? crypto?))
+                                0 30)
+            address (if crypto? #'vectors/hash-chunk #'vectors/generate-chunk-address)
+            original @address
+            calls (atom 0)]
+        (try
+          (doseq [i [2 12 22]] (generations/delete! builder i))
+          (is (thrown? OutOfMemoryError
+                       (with-redefs-fn
+                         {address (fn [& args]
+                                    (if (= 2 (swap! calls inc))
+                                      (throw (OutOfMemoryError. "simulated"))
+                                      (apply original args)))}
+                         #(generations/expunge-deleted! builder))))
+          (let [sealed (seal! (generations/expunge-deleted! builder))]
+            (is (= (disj (set (range 30)) 2 12 22)
+                   (ids-in-generation store (generations/generation-id sealed) (range 30))))
+            (close! sealed))
+          (finally
+            (delete-tree! dir)))))))
 
 (deftest an-expunged-crypto-branch-still-verifies
   (let [dir (temp-dir)

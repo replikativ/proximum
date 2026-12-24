@@ -9,6 +9,7 @@
             [proximum.crypto :as crypto]
             [proximum.generations :as generations]
             [proximum.protocols :as p]
+            [proximum.vectors :as vectors]
             [proximum.versioning :as versioning])
   (:import [java.util.concurrent CompletableFuture]
            [java.util.function Function]
@@ -133,6 +134,70 @@
         (a/<!! (p/close! idx))
         (delete-tree! dir)))))
 
+(deftest a-sync-commits-only-what-it-has-awaited
+  (doseq [crypto? [false true]]
+    (testing (str "crypto-hash? " crypto?)
+      (let [dir (temp-dir)
+            store (memory-store)
+            idx (insert-range (new-index store dir :crypto-hash? crypto?) 0 5)
+            release (a/promise-chan)
+            delayed (fn [store key & args]
+                      (if (and (chunk-key? :vectors key) (not (:sync? (last args))))
+                        (a/go (a/<! release)
+                              (a/<! (apply original-assoc store key args)))
+                        (apply original-assoc store key args)))
+            syncing (with-redefs [k/assoc delayed] (p/sync! idx))
+            ;; Fills the chunk that is being written, with a version that fails.
+            more (with-redefs [k/assoc (failing-assoc :vectors disk-full)]
+                   (insert-range idx 5 10))]
+        (try
+          (a/put! release true)
+          (is (= 5 (core/count-vectors (a/<!! syncing))))
+          (is (complete? store 5))
+          (when crypto?
+            (is (:valid? (crypto/verify-from-cold nil :main :store store))))
+          (is (some? more))
+          (finally
+            (a/<!! (p/close! idx))
+            (delete-tree! dir)))))))
+
+(deftest an-error-while-writing-a-chunk-forgets-nothing
+  (let [bytes-of @#'vectors/read-chunk-bytes
+        out-of-memory (fn [& _] (throw (OutOfMemoryError. "simulated")))]
+    (testing "in the retry of a failed write"
+      (let [dir (temp-dir)
+            store (memory-store)
+            idx (with-redefs [k/assoc (failing-assoc :vectors disk-full)]
+                  (insert-range (new-index store dir) 0 25))]
+        (try
+          (is (thrown? OutOfMemoryError
+                       (with-redefs-fn {#'vectors/read-chunk-bytes out-of-memory}
+                         #(p/sync! idx))))
+          (is (not (instance? Throwable (a/<!! (p/sync! idx)))))
+          (is (complete? store 25))
+          (finally
+            (a/<!! (p/close! idx))
+            (delete-tree! dir)))))
+    (testing "of a full chunk, while appending"
+      (let [dir (temp-dir)
+            store (memory-store)
+            vs (vectors/create-store* store 2 10 200 (str dir "/vectors.bin") false)
+            append! #(vectors/append! vs (vector-of %))]
+        (try
+          (run! append! (range 9))
+          (is (thrown? OutOfMemoryError
+                       (with-redefs-fn {#'vectors/read-chunk-bytes out-of-memory}
+                         #(append! 9))))
+          (run! append! (range 10 13))
+          (is (identical? vs (a/<!! (vectors/sync! vs))))
+          (is (= #{0 1} (set (keys @(:chunk-address-map vs)))))
+          (is (= (vec (bytes-of vs 1 3 nil))
+                 (vec (k/get store [:vectors :chunk (get @(:chunk-address-map vs) 1)]
+                             nil {:sync? true}))))
+          (finally
+            (a/<!! (vectors/close! vs))
+            (delete-tree! dir)))))))
+
 (deftest a-generation-with-a-failed-chunk-is-not-sealed
   (doseq [kind [:vectors :edges]]
     (let [dir (temp-dir)
@@ -190,6 +255,16 @@
       (is (= :chunk-write-failed
              (:reason (ex-data (with-redefs [k/assoc (failing-assoc :vectors disk-full)]
                                  (a/<!! (versioning/merge! idx :feature {:ids :all})))))))
+      (testing "also when it throws, and the source is closed"
+        (let [source (atom nil)
+              restore p/restore-index]
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (with-redefs [p/restore-index (fn [& args]
+                                                       (reset! source (apply restore args)))
+                                     k/assoc (failing-assoc :vectors disk-full)
+                                     vectors/append! (fn [& _] (throw (ex-info "x" {})))]
+                         (versioning/merge! idx :feature {:ids :all}))))
+          (is (some? @(:close-result (p/vector-storage @source))))))
       (finally
         (a/<!! (p/close! feature))
         (a/<!! (p/close! idx))
@@ -213,6 +288,24 @@
         (is (instance? Throwable (a/<!! (p/close! idx)))
             "closing reports what it could not write"))
       (finally
+        (delete-tree! dir)))))
+
+(deftest a-refused-sync-is-reported-by-online-compaction
+  (let [dir (temp-dir)
+        idx (a/<!! (p/sync! (insert-range (new-index (memory-store) (str dir "/source")) 0 5)))
+        _ (a/<!! (p/sync! (insert-range idx 5 7)))
+        state (compaction/start-online-compaction
+               idx {:store-config {:backend :memory :id (random-uuid)}
+                    :mmap-dir (str dir "/target")})
+        refused? #(= :main (:branch (ex-data %)))]
+    (try
+      ;; `idx` is behind its branch, which sync! refuses by throwing.
+      (is (refused? (try (p/sync! idx) (catch clojure.lang.ExceptionInfo e e))))
+      (is (refused? (a/<!! (p/sync! state))))
+      (with-redefs-fn {#'vectors/flush-async! (fn [_] (throw (ex-info "x" {:branch :main})))}
+        #(is (refused? (a/<!! (p/flush! state)))))
+      (finally
+        (a/<!! (p/close! (compaction/abort-online-compaction! state)))
         (delete-tree! dir)))))
 
 (deftest flushing-during-online-compaction-returns-the-state

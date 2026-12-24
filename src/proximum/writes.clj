@@ -6,7 +6,8 @@
    a commit would then name chunks that do not exist.
 
    Every operation of Proximum that returns a channel delivers either its
-   result or a Throwable."
+   result or a Throwable. Only `generations/discard!` ignores failures: they
+   concern the abandoned work."
   (:require [clojure.core.async :as a]
             [konserve.core :as k]))
 

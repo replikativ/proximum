@@ -173,9 +173,7 @@
     ;; cache instead of discarding it and reloading every chunk from konserve.
     ;; Safe because branch! requires a synced source: the copy is exactly the
     ;; state this commit describes.
-    (when-let [mmap-buf (:mmap-buf forked-vectors)]
-      (vectors/update-header-commit! mmap-buf new-commit-id)
-      (.force ^java.nio.MappedByteBuffer mmap-buf))
+    (vectors/stamp-commit! forked-vectors new-commit-id (vectors/count-vectors forked-vectors))
 
     ;; Assemble forked index using Forkable protocol
     (p/assemble-forked-index idx forked-vectors forked-graph new-branch new-commit-id)))
@@ -445,7 +443,10 @@
                            :parents #{commit-a commit-b commit-c}})
 
    Returns:
-     New synced index with merged vectors and merge commit"
+     Channel that delivers the new synced index with merged vectors and merge
+     commit, or a Throwable when the commit failed. The branch is unchanged
+     then, but the inserted vectors already occupy slots of `idx`: close it and
+     load the branch again before another attempt."
   [idx source-branch {:keys [ids parents message]}]
   (when-not ids
     (throw (ex-info "merge! requires :ids option" {:hint "Use :all or a collection of external-ids"})))
@@ -457,45 +458,51 @@
         ;; Restore source index
         source-idx (p/restore-index source-snapshot edge-store
                                     {:mmap-dir (p/mmap-dir idx)})
-        ;; Determine which IDs to copy
-        ids-to-copy (if (= ids :all)
-                      (keep :external-id (seq (p/external-id-index source-idx)))
-                      ids)
-        ;; Copy vectors from source to target, skipping duplicates
-        merged-idx (reduce (fn [acc ext-id]
-                             ;; Skip if already exists in target
-                             (if (when-let [entry (first (filter #(= (:external-id %) ext-id)
-                                                                 (seq (p/external-id-index acc))))]
-                                   (:node-id entry))
-                               acc
-                               (if-let [internal-id (when-let [entry (first (filter #(= (:external-id %) ext-id)
-                                                                                    (seq (p/external-id-index source-idx))))]
-                                                      (:node-id entry))]
-                                 (let [vec (p/get-vector source-idx internal-id)
-                                       meta (p/get-metadata source-idx internal-id)]
-                                   (if vec
-                                     (p/insert acc vec (assoc meta :external-id ext-id))
-                                     acc))
-                                 acc)))
-                           idx
-                           ids-to-copy)
-        ;; Determine parents for merge commit
-        merge-parents (or parents
-                          #{(p/current-commit idx)
-                            (:commit-id source-snapshot)})
-        ;; Sync with merge parents to create the merge commit - returns channel
-        sync-chan (p/sync! merged-idx {:parents merge-parents
-                                       :message message})]
+        close-source! (fn []
+                        (a/go
+                          (let [closed (some-> (p/close! source-idx) a/<!)]
+                            (when (instance? Throwable closed)
+                              (log/warn :proximum/versioning "Could not close the merged source index"
+                                        {:branch source-branch :error (ex-message closed)})))))]
     ;; Return a channel that delivers the synced index, and fold the source
     ;; index's cleanup into it rather than firing it off unawaited. Taking from
     ;; the returned channel now means the source's mmap really is released,
     ;; instead of that happening at some arbitrary later moment.
-    (a/go
-      (let [synced (a/<! sync-chan)]
-        (when-let [close-ch (p/close! source-idx)]
-          (let [closed (a/<! close-ch)]
-            (when (instance? Throwable closed)
-              (log/warn :proximum/versioning "Could not close the merged source index"
-                        {:branch source-branch :error (ex-message closed)}))))
-        ;; The merged index, or the Throwable that sync! delivered.
-        synced))))
+    (try
+      (let [;; Determine which IDs to copy
+            ids-to-copy (if (= ids :all)
+                          (keep :external-id (seq (p/external-id-index source-idx)))
+                          ids)
+        ;; Copy vectors from source to target, skipping duplicates
+            merged-idx (reduce (fn [acc ext-id]
+                             ;; Skip if already exists in target
+                                 (if (when-let [entry (first (filter #(= (:external-id %) ext-id)
+                                                                     (seq (p/external-id-index acc))))]
+                                       (:node-id entry))
+                                   acc
+                                   (if-let [internal-id (when-let [entry (first (filter #(= (:external-id %) ext-id)
+                                                                                        (seq (p/external-id-index source-idx))))]
+                                                          (:node-id entry))]
+                                     (let [vec (p/get-vector source-idx internal-id)
+                                           meta (p/get-metadata source-idx internal-id)]
+                                       (if vec
+                                         (p/insert acc vec (assoc meta :external-id ext-id))
+                                         acc))
+                                     acc)))
+                               idx
+                               ids-to-copy)
+        ;; Determine parents for merge commit
+            merge-parents (or parents
+                              #{(p/current-commit idx)
+                                (:commit-id source-snapshot)})
+        ;; Sync with merge parents to create the merge commit - returns channel
+            sync-chan (p/sync! merged-idx {:parents merge-parents
+                                           :message message})]
+        (a/go
+          (let [synced (a/<! sync-chan)]
+            (a/<! (close-source!))
+            ;; The merged index, or the Throwable that sync! delivered.
+            synced)))
+      (catch Throwable failure
+        (a/<!! (close-source!))
+        (throw failure)))))

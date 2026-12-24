@@ -111,7 +111,9 @@
 
 (defrecord MmapResource
            [mmap-path mmap-buf mem-segment arena delete-on-last? refs closed?
-            linear-tip])
+            linear-tip
+            claim ;; keeps other stores of this process off the file
+            ])
 
 (defrecord VectorStore
            [store          ;; konserve store
@@ -143,11 +145,63 @@
                                 ;; expunge! but still present in the mmap
             ])
 
+(def ^:private ^java.util.HashMap file-claims
+  "Canonical path -> WeakReference to the claim of the store that has the file
+   mapped. Guarded by its own monitor. Weak, so that an index that was dropped
+   without being closed does not block its file."
+  (java.util.HashMap.))
+
+(defn- claim-file!
+  "Reserve the mmap file for one store and its linear generations.
+
+   They write and erase vectors in the file, which another store on the same
+   file would see: the second handle on a branch, or an index of another store
+   with the same `:mmap-dir`. When `path` is taken, or nil, this reserves a new
+   file that is deleted when the store is closed.
+   Returns {:path :claim :disposable?}."
+  [path]
+  (locking file-claims
+    (.removeIf (.entrySet file-claims)
+               (reify java.util.function.Predicate
+                 (test [_ entry]
+                   (nil? (.get ^java.lang.ref.WeakReference
+                          (.getValue ^java.util.Map$Entry entry))))))
+    (let [canonical #(.getCanonicalPath (File. ^String %))
+          free? (and path (not (.containsKey file-claims (canonical path))))
+          path (cond
+                 free? path
+                 path (str path "." (java.util.UUID/randomUUID))
+                 ;; UUID, not currentTimeMillis: two loads in the same
+                 ;; millisecond would otherwise share one file.
+                 :else (str (System/getProperty "java.io.tmpdir")
+                            "/vectors-" (java.util.UUID/randomUUID) ".mmap"))
+          claim (Object.)]
+      (.put file-claims (canonical path) (java.lang.ref.WeakReference. claim))
+      {:path path :claim claim :disposable? (not free?)})))
+
+(defn- release-file!
+  "Give up a claim. Delete a disposable file before this: afterwards another
+   store may be using the path."
+  [path claim]
+  (locking file-claims
+    (let [canonical (.getCanonicalPath (File. ^String path))
+          ^java.lang.ref.WeakReference holder (.get file-claims canonical)]
+      (when (and holder (identical? claim (.get holder)))
+        (.remove file-claims canonical))))
+  nil)
+
+(defn- abandon-file!
+  "Give up a claim whose store could not be opened."
+  [{:keys [path claim disposable?]}]
+  (when disposable?
+    (.delete (File. ^String path)))
+  (release-file! path claim))
+
 (defn- mmap-resource
-  [mmap-path mmap-buf mem-segment arena delete-on-last?]
-  (->MmapResource mmap-path mmap-buf mem-segment arena
-                  (atom (boolean delete-on-last?)) (atom 1) (atom false)
-                  (atom nil)))
+  [{:keys [path claim disposable?]} mmap-buf mem-segment arena]
+  (->MmapResource path mmap-buf mem-segment arena
+                  (atom disposable?) (atom 1) (atom false)
+                  (atom nil) claim))
 
 (defn- chunk-id
   "Get chunk ID for a vector index."
@@ -327,35 +381,214 @@
   "Internal: Create a new vector store with mmap cache.
    Called only from create-index. All params required."
   [store dim chunk-size capacity mmap-path crypto-hash?]
-  (let [actual-mmap-path (or mmap-path
-                             (str (System/getProperty "java.io.tmpdir")
-                                  "/vectors-" (java.util.UUID/randomUUID) ".mmap"))
-        {:keys [mmap-buf mem-segment arena]} (create-mmap-file actual-mmap-path dim chunk-size capacity)
-        resource (mmap-resource actual-mmap-path mmap-buf mem-segment arena
-                                (nil? mmap-path))]
+  (let [{actual-mmap-path :path :keys [disposable?] :as file} (claim-file! mmap-path)
+        {:keys [mmap-buf mem-segment arena]}
+        (try
+          (create-mmap-file actual-mmap-path dim chunk-size capacity)
+          (catch Throwable failure
+            (abandon-file! file)
+            (throw failure)))
+        resource (mmap-resource file mmap-buf mem-segment arena)
+        vs (->VectorStore
+            store
+            dim
+            chunk-size
+            (atom 0)
+            (atom [])           ;; write-buffer
+            (atom #{})          ;; pending-writes
+            actual-mmap-path
+            disposable?         ;; owns-mmap-file?
+            mmap-buf
+            mem-segment
+            arena
+            capacity
+            crypto-hash?
+            (when crypto-hash? (atom nil))   ;; commit-hash
+            (when crypto-hash? (atom []))    ;; pending-chunk-hashes
+            (atom {})                          ;; chunk-address-map (always, for PSS storage)
+            (atom nil)                         ;; close-result
+            (atom 0)                           ;; active-leases
+            (atom false)                       ;; cleanup-started?
+            resource
+            nil                                ;; linear-parent
+            (atom {}))]                        ;; expunged
+    (reset! (:linear-tip resource) vs)
+    vs))
+
+(defn copy-mmap-for-branch!
+  "Copy mmap file for a new branch using reflink if supported.
+
+   Args:
+     src-path        - Source mmap file path
+     dst-path        - Destination mmap file path
+     reflink-supported - Boolean indicating if reflink is supported
+
+   Returns:
+     {:copied true, :reflink true/false} on success
+     Throws on failure."
+  [^String src-path ^String dst-path reflink-supported]
+  (let [src-file (File. src-path)]
+    (when-not (.exists src-file)
+      (throw (ex-info "Source mmap file does not exist" {:src-path src-path})))
+
+    (let [cp-args (if reflink-supported
+                    ["cp" "--reflink=auto" src-path dst-path]
+                    ["cp" src-path dst-path])
+          proc (.start (ProcessBuilder. ^java.util.List cp-args))
+          exit-code (.waitFor proc)]
+      (when-not (zero? exit-code)
+        (throw (ex-info "Failed to copy mmap file"
+                        {:src-path src-path
+                         :dst-path dst-path
+                         :exit-code exit-code})))
+      {:copied true :reflink reflink-supported})))
+
+(defn- open-claimed-store
+  "`open-store*` on a file that `claim-file!` reserved."
+  [{actual-mmap-path :path :keys [disposable?] :as file}
+   store dim chunk-size crypto-hash? address-map vector-count commit-hash
+   capacity snapshot-commit-id {:keys [fetch-width] :or {fetch-width fetch/default-width}}]
+  (let [;; Determine capacity needed. The created capacity governs, so a
+       ;; restored index has exactly the ceiling it was created with:
+       ;;   - sizing below it stranded appends at count + headroom, which on
+       ;;     hosts where the mmap cache does not survive a restart reset the
+       ;;     ceiling on every boot ("Index capacity exceeded" far below the
+       ;;     configured :capacity, with :utilization reported against that
+       ;;     phantom ceiling rather than the real one)
+       ;;   - sizing above it let appends past :max-nodes through the guard in
+       ;;     hnsw/insert and blow up inside PersistentEdgeIndex with a raw
+       ;;     ArrayIndexOutOfBoundsException instead of the intended error
+       ;; The mmap file is sparse, so sizing to the created capacity costs disk
+       ;; only as live vectors land - though the apparent size is the full
+       ;; capacity, which quotas and backup tools do see.
+        extra-capacity 10000
+        _ (when (and capacity (> vector-count (long capacity)))
+           ;; Sizing up to fit would produce a store that loads and then breaks:
+           ;; the PersistentEdgeIndex is built at :max-nodes, so the first
+           ;; search past it throws ArrayIndexOutOfBoundsException. Refuse
+           ;; instead, in line with the config validation in restore-index.
+            (throw (ex-info "Stored vector count exceeds the index's created capacity"
+                            {:vector-count vector-count
+                             :capacity (long capacity)
+                             :hint "The snapshot and the index config disagree; the store looks corrupt or hand-edited"})))
+        required-capacity (if capacity
+                            (long capacity)
+                            (+ vector-count extra-capacity))
+       ;; Create or reuse mmap
+        existing-mmap (open-existing-mmap actual-mmap-path)
+       ;; Check if existing mmap is compatible
+        mmap-compatible? (and existing-mmap
+                              (= dim (get-in existing-mmap [:header :dim]))
+                              (= chunk-size (get-in existing-mmap [:header :chunk-size])))
+        mmap-header-count (if mmap-compatible?
+                            (get-in existing-mmap [:header :count])
+                            0)
+        reuse-existing? (and mmap-compatible?
+                             (>= (:capacity existing-mmap) required-capacity))
+       ;; Release a mapping we opened but are not adopting: a shared Arena has
+       ;; no cleaner, so dropping it on the floor retains the mapping (and its
+       ;; address space) for the life of the process.
+        _ (when (and existing-mmap (not reuse-existing?))
+            (.close ^Arena (:arena existing-mmap)))
+       ;; Bind the FILE's capacity separately - it is not the index's ceiling.
+       ;; A file written before restores honoured the created capacity is
+       ;; routinely larger than :max-nodes, and adopting its size here is what
+       ;; let appends past :max-nodes through the guard in hnsw/insert.
+        {:keys [mmap-buf mem-segment arena] file-capacity :capacity}
+        (if reuse-existing?
+          existing-mmap
+          (create-mmap-file actual-mmap-path dim chunk-size required-capacity))
+       ;; The created capacity governs whenever we know it, however big the
+       ;; file underneath happens to be.
+        store-capacity (if capacity required-capacity file-capacity)
+        resource (mmap-resource file mmap-buf mem-segment arena)
+       ;; Load chunks from konserve that the mmap does not already hold.
+       ;; Gate on reuse-existing?, NOT mmap-compatible?: when the mapping is
+       ;; rejected (too small) we recreate it, but create-mmap-file setLengths
+       ;; the same path rather than zeroing it, so the old bytes are still
+       ;; there. Trusting the rejected file's header count then skips reloading
+       ;; chunks the caller never validated - serving whatever happened to be
+       ;; in that file. Only a mapping we actually adopted may be trusted.
+       ;;
+       ;; ...and only when the file's contents belong to THIS branch state.
+       ;; Skipping a chunk means serving it from the file instead of konserve,
+       ;; which is sound exactly when the file is a prefix of this lineage.
+       ;; Nothing established that before: a file left by another store sharing
+       ;; the :mmap-dir, or by a lineage since rewound with reset!, was trusted
+       ;; on its header count alone and served another index's vectors.
+       ;; sync! stamps the commit id the contents correspond to, so requiring
+       ;; it to equal the branch snapshot's is a positive identity check rather
+       ;; than an inference. An unstamped file (written before this field, or
+       ;; never synced) is never trusted. A mismatch costs a reload from
+       ;; konserve, which is the source of truth - being wrong here is slow,
+       ;; not incorrect.
+        cache-belongs? (and reuse-existing?
+                            (some? snapshot-commit-id)
+                            (= snapshot-commit-id
+                               (get-in existing-mmap [:header :commit-id])))
+        start-chunk (if cache-belongs?
+                      (chunk-id mmap-header-count chunk-size)
+                      0)
+        end-chunk (if (zero? vector-count)
+                    0
+                    (inc (chunk-id (dec vector-count) chunk-size)))]
+   ;; Load missing chunks using address-map: FETCH in parallel, APPLY serially
+   ;; (see proximum.fetch). Every chunk lands at its own mmap offset, but the
+   ;; buffer writes stay on this one thread anyway — only the konserve reads,
+   ;; which are the cost, fan out.
+   ;; A chunk that cannot be loaded is an error: its vectors would read as
+   ;; zeros. Release the mapping then, since nobody owns it yet.
+    (try
+      (let [chunk-data (fetch/fetch-all!
+                        store
+                        (for [cid (range start-chunk end-chunk)]
+                          [cid (chunk-key (get address-map cid))])
+                        fetch-width)]
+        (doseq [[cid data] chunk-data]
+          (load-chunk-bytes-to-mmap! mmap-buf dim chunk-size cid data)))
+      (catch Throwable failure
+        (.close ^Arena arena)
+        (throw failure)))
+   ;; Loading rewrote the file, so restamp it to describe what it now holds.
+   ;;
+   ;; The stamp has to track CONTENTS, not the last sync. Opening an older or
+   ;; diverged commit loads that commit's chunks into this branch's file while
+   ;; leaving the previous stamp in place - after which the branch head's next
+   ;; open would trust its own stamp and be served the other lineage's vectors.
+   ;; (Reproduced: reset! a branch, diverge, load-commit the abandoned commit,
+   ;; reopen the head - it served the abandoned lineage.) Stamping here keeps
+   ;; the invariant "the header describes the bytes", so time travel merely
+   ;; costs the head a reload on its next open instead of corrupting it.
+   ;;
+   ;; It also means a read-only consumer that never syncs still gets a usable
+   ;; cache from its second open onward.
+    (when (and snapshot-commit-id (not cache-belongs?))
+      (update-header-count! mmap-buf vector-count)
+      (update-header-commit! mmap-buf snapshot-commit-id)
+      (.force ^MappedByteBuffer mmap-buf))
     (let [vs (->VectorStore
               store
               dim
               chunk-size
-              (atom 0)
-              (atom [])           ;; write-buffer
-              (atom #{})          ;; pending-writes
+              (atom vector-count)
+              (atom [])
+              (atom #{})
               actual-mmap-path
-              (nil? mmap-path)    ;; owns-mmap-file? - true only if we generated the path
+              disposable?                    ;; owns-mmap-file?
               mmap-buf
               mem-segment
               arena
-              capacity
+              store-capacity
               crypto-hash?
-              (when crypto-hash? (atom nil))   ;; commit-hash
-              (when crypto-hash? (atom []))    ;; pending-chunk-hashes
-              (atom {})                          ;; chunk-address-map (always, for PSS storage)
-              (atom nil)                         ;; close-result
-              (atom 0)                           ;; active-leases
-              (atom false)                       ;; cleanup-started?
+              (when crypto-hash? (atom commit-hash))
+              (when crypto-hash? (atom []))
+              (atom (or address-map {}))     ;; Always create chunk-address-map
+              (atom nil)                     ;; close-result
+              (atom 0)                       ;; active-leases
+              (atom false)                   ;; cleanup-started?
               resource
-              nil                                ;; linear-parent
-              (atom {}))]                        ;; expunged
+              nil                            ;; linear-parent
+              (atom {}))]                    ;; expunged
       (reset! (:linear-tip resource) vs)
       vs)))
 
@@ -367,170 +600,35 @@
    which is the authority on how large the index may grow - the same value
    restore-index sizes the PersistentEdgeIndex from. Pass nil only when no
    config is available, in which case sizing falls back to the vector count
-   plus a fixed headroom."
+   plus a fixed headroom.
+
+   Another open store of this process keeps `mmap-path` to itself; this one then
+   uses a new file next to it, loaded from konserve.
+
+   Options:
+     :fetch-width - chunks read from konserve at a time
+     :copy-from   - {:path :reflink?}, a mmap file to start from"
   ([store dim chunk-size crypto-hash? mmap-path address-map vector-count commit-hash
     capacity snapshot-commit-id]
    (open-store* store dim chunk-size crypto-hash? mmap-path address-map vector-count
                 commit-hash capacity snapshot-commit-id {}))
   ([store dim chunk-size crypto-hash? mmap-path address-map vector-count commit-hash
-    capacity snapshot-commit-id {:keys [fetch-width] :or {fetch-width fetch/default-width}}]
-   (let [;; Try to open existing mmap if path provided
-         existing-mmap (when mmap-path (open-existing-mmap mmap-path))
-        ;; Check if existing mmap is compatible
-         mmap-compatible? (and existing-mmap
-                               (= dim (get-in existing-mmap [:header :dim]))
-                               (= chunk-size (get-in existing-mmap [:header :chunk-size])))
-         mmap-header-count (if mmap-compatible?
-                             (get-in existing-mmap [:header :count])
-                             0)
-        ;; Determine capacity needed. The created capacity governs, so a
-        ;; restored index has exactly the ceiling it was created with:
-        ;;   - sizing below it stranded appends at count + headroom, which on
-        ;;     hosts where the mmap cache does not survive a restart reset the
-        ;;     ceiling on every boot ("Index capacity exceeded" far below the
-        ;;     configured :capacity, with :utilization reported against that
-        ;;     phantom ceiling rather than the real one)
-        ;;   - sizing above it let appends past :max-nodes through the guard in
-        ;;     hnsw/insert and blow up inside PersistentEdgeIndex with a raw
-        ;;     ArrayIndexOutOfBoundsException instead of the intended error
-        ;; The mmap file is sparse, so sizing to the created capacity costs disk
-        ;; only as live vectors land - though the apparent size is the full
-        ;; capacity, which quotas and backup tools do see.
-         extra-capacity 10000
-         _ (when (and capacity (> vector-count (long capacity)))
-            ;; Sizing up to fit would produce a store that loads and then breaks:
-            ;; the PersistentEdgeIndex is built at :max-nodes, so the first
-            ;; search past it throws ArrayIndexOutOfBoundsException. Refuse
-            ;; instead, in line with the config validation in restore-index.
-             (throw (ex-info "Stored vector count exceeds the index's created capacity"
-                             {:vector-count vector-count
-                              :capacity (long capacity)
-                              :hint "The snapshot and the index config disagree; the store looks corrupt or hand-edited"})))
-         required-capacity (if capacity
-                             (long capacity)
-                             (+ vector-count extra-capacity))
-        ;; Create or reuse mmap
-         actual-mmap-path (or mmap-path
-                              (str (System/getProperty "java.io.tmpdir")
-                                  ;; UUID, not currentTimeMillis: two loads in
-                                  ;; the same millisecond would otherwise share
-                                  ;; one temp file and overwrite each other.
-                                   "/vectors-" (java.util.UUID/randomUUID) ".mmap"))
-         reuse-existing? (and mmap-compatible?
-                              (>= (:capacity existing-mmap) required-capacity))
-        ;; Release a mapping we opened but are not adopting: a shared Arena has
-        ;; no cleaner, so dropping it on the floor retains the mapping (and its
-        ;; address space) for the life of the process.
-         _ (when (and existing-mmap (not reuse-existing?))
-             (.close ^Arena (:arena existing-mmap)))
-        ;; Bind the FILE's capacity separately - it is not the index's ceiling.
-        ;; A file written before restores honoured the created capacity is
-        ;; routinely larger than :max-nodes, and adopting its size here is what
-        ;; let appends past :max-nodes through the guard in hnsw/insert.
-         {:keys [mmap-buf mem-segment arena] file-capacity :capacity}
-         (if reuse-existing?
-           existing-mmap
-           (create-mmap-file actual-mmap-path dim chunk-size required-capacity))
-        ;; The created capacity governs whenever we know it, however big the
-        ;; file underneath happens to be.
-         store-capacity (if capacity required-capacity file-capacity)
-         resource (mmap-resource actual-mmap-path mmap-buf mem-segment arena
-                                 (nil? mmap-path))
-        ;; Load chunks from konserve that the mmap does not already hold.
-        ;; Gate on reuse-existing?, NOT mmap-compatible?: when the mapping is
-        ;; rejected (too small) we recreate it, but create-mmap-file setLengths
-        ;; the same path rather than zeroing it, so the old bytes are still
-        ;; there. Trusting the rejected file's header count then skips reloading
-        ;; chunks the caller never validated - serving whatever happened to be
-        ;; in that file. Only a mapping we actually adopted may be trusted.
-        ;;
-        ;; ...and only when the file's contents belong to THIS branch state.
-        ;; Skipping a chunk means serving it from the file instead of konserve,
-        ;; which is sound exactly when the file is a prefix of this lineage.
-        ;; Nothing established that before: a file left by another store sharing
-        ;; the :mmap-dir, or by a lineage since rewound with reset!, was trusted
-        ;; on its header count alone and served another index's vectors.
-        ;; sync! stamps the commit id the contents correspond to, so requiring
-        ;; it to equal the branch snapshot's is a positive identity check rather
-        ;; than an inference. An unstamped file (written before this field, or
-        ;; never synced) is never trusted. A mismatch costs a reload from
-        ;; konserve, which is the source of truth - being wrong here is slow,
-        ;; not incorrect.
-         cache-belongs? (and reuse-existing?
-                             (some? snapshot-commit-id)
-                             (= snapshot-commit-id
-                                (get-in existing-mmap [:header :commit-id])))
-         start-chunk (if cache-belongs?
-                       (chunk-id mmap-header-count chunk-size)
-                       0)
-         end-chunk (if (zero? vector-count)
-                     0
-                     (inc (chunk-id (dec vector-count) chunk-size)))]
-    ;; Load missing chunks using address-map: FETCH in parallel, APPLY serially
-    ;; (see proximum.fetch). Every chunk lands at its own mmap offset, but the
-    ;; buffer writes stay on this one thread anyway — only the konserve reads,
-    ;; which are the cost, fan out.
-    ;; A chunk that cannot be loaded is an error: its vectors would read as
-    ;; zeros. Release the mapping then, since nobody owns it yet.
+    capacity snapshot-commit-id {:keys [copy-from] :as opts}]
+   (let [file (claim-file! mmap-path)]
      (try
-       (let [chunk-data (fetch/fetch-all!
-                         store
-                         (for [cid (range start-chunk end-chunk)]
-                           [cid (chunk-key (get address-map cid))])
-                         fetch-width)]
-         (doseq [[cid data] chunk-data]
-           (load-chunk-bytes-to-mmap! mmap-buf dim chunk-size cid data)))
+       (when copy-from
+         (copy-mmap-for-branch! (:path copy-from) (:path file) (:reflink? copy-from)))
+       (open-claimed-store file store dim chunk-size crypto-hash? address-map
+                           vector-count commit-hash capacity snapshot-commit-id opts)
        (catch Throwable failure
-         (.close ^Arena arena)
-         (when-not mmap-path
-           (.delete (File. ^String actual-mmap-path)))
-         (throw failure)))
-    ;; Loading rewrote the file, so restamp it to describe what it now holds.
-    ;;
-    ;; The stamp has to track CONTENTS, not the last sync. Opening an older or
-    ;; diverged commit loads that commit's chunks into this branch's file while
-    ;; leaving the previous stamp in place - after which the branch head's next
-    ;; open would trust its own stamp and be served the other lineage's vectors.
-    ;; (Reproduced: reset! a branch, diverge, load-commit the abandoned commit,
-    ;; reopen the head - it served the abandoned lineage.) Stamping here keeps
-    ;; the invariant "the header describes the bytes", so time travel merely
-    ;; costs the head a reload on its next open instead of corrupting it.
-    ;;
-    ;; It also means a read-only consumer that never syncs still gets a usable
-    ;; cache from its second open onward.
-     (when (and snapshot-commit-id (not cache-belongs?))
-       (update-header-count! mmap-buf vector-count)
-       (update-header-commit! mmap-buf snapshot-commit-id)
-       (.force ^MappedByteBuffer mmap-buf))
-     (let [vs (->VectorStore
-               store
-               dim
-               chunk-size
-               (atom vector-count)
-               (atom [])
-               (atom #{})
-               actual-mmap-path
-               (nil? mmap-path)    ;; owns-mmap-file? - true only if we generated the path
-               mmap-buf
-               mem-segment
-               arena
-               store-capacity
-               crypto-hash?
-               (when crypto-hash? (atom commit-hash))
-               (when crypto-hash? (atom []))
-               (atom (or address-map {}))     ;; Always create chunk-address-map
-               (atom nil)                     ;; close-result
-               (atom 0)                       ;; active-leases
-               (atom false)                   ;; cleanup-started?
-               resource
-               nil                            ;; linear-parent
-               (atom {}))]                    ;; expunged
-       (reset! (:linear-tip resource) vs)
-       vs))))
+         (abandon-file! file)
+         (throw failure))))))
+
 (defn- read-chunk-bytes
   "The bytes of the first `n` vectors of a chunk, from the mmap, with expunged
-   vectors as zeros. The store and the mmap use the same layout."
-  ^bytes [^VectorStore vs cid n]
+   vectors and those at `extra-expunged` as zeros. The store and the mmap use
+   the same layout."
+  ^bytes [^VectorStore vs cid n extra-expunged]
   (let [dim (long (:dim vs))
         first-idx (* (long cid) (long (:chunk-size vs)))
         end-idx (+ first-idx (long n))
@@ -541,7 +639,7 @@
         ^MappedByteBuffer local-buf (.duplicate ^MappedByteBuffer (:mmap-buf vs))]
     (.position local-buf (int (vector-offset dim first-idx)))
     (.get local-buf data)
-    (doseq [idx expunged
+    (doseq [idx (concat expunged extra-expunged)
             :let [idx (long idx)]
             :when (< idx end-idx)]
       (let [from (* (- idx first-idx) dim 4)]
@@ -564,11 +662,15 @@
    The content comes from the mmap: append! has written buffered vectors there,
    next to those an earlier flush persisted. Reading the earlier part back from
    konserve instead would miss it while its write is still in flight or has
-   failed."
-  [^VectorStore vs cid]
+   failed.
+
+   Vectors at the indices `expunged` become zeros, in this and all later
+   versions. They are recorded only once the write is under way: a vector that
+   is recorded without a new version would be taken for erased."
+  [^VectorStore vs cid expunged]
   (let [chunk-size (long (:chunk-size vs))
         n (min chunk-size (- (long @(:count-atom vs)) (* (long cid) chunk-size)))
-        chunk-bytes (read-chunk-bytes vs cid n)
+        chunk-bytes (read-chunk-bytes vs cid n expunged)
         ;; In merkle mode: address = hash(content)
         ;; In normal mode: address = random UUID
         new-addr (if (:crypto-hash? vs)
@@ -579,13 +681,18 @@
     (when (:crypto-hash? vs)
       (swap! (:pending-chunk-hashes vs) conj new-addr))
     (swap! (:chunk-address-map vs) assoc cid new-addr)
+    (when (seq expunged)
+      (swap! (:expunged vs) update cid (fnil into #{}) expunged))
     write))
 
-(defn- buffered-chunk-id
-  "The chunk that the buffered vectors belong to, or nil without any."
+(defn- buffered-chunk-ids
+  "The chunks that the buffered vectors belong to. More than one only when
+   writing a full chunk threw."
   [^VectorStore vs]
   (when-let [buffer (seq @(:write-buffer vs))]
-    (chunk-id (- (long @(:count-atom vs)) (count buffer)) (:chunk-size vs))))
+    (let [end (long @(:count-atom vs))]
+      (range (chunk-id (- end (count buffer)) (:chunk-size vs))
+             (inc (chunk-id (dec end) (:chunk-size vs)))))))
 
 (defn- flush-write-buffer-async!
   "Flush pending vectors to konserve asynchronously.
@@ -598,8 +705,9 @@
    - Computes content hash for each chunk
    - Tracks hashes in pending-chunk-hashes for commit computation"
   [^VectorStore vs]
-  (when-let [cid (buffered-chunk-id vs)]
-    (write-new-chunk-version! vs cid)
+  (when-let [cids (buffered-chunk-ids vs)]
+    (doseq [cid cids]
+      (write-new-chunk-version! vs cid nil))
     (reset! (:write-buffer vs) [])))
 
 (defn- retry-failed-writes!
@@ -609,22 +717,32 @@
   (doseq [{cid :chunk-id addr :address n :vectors :as write} @(:pending-writes vs)
           :let [failure (writes/failure write)]
           :when failure]
-    (swap! (:pending-writes vs) disj write)
     (when (= addr (get @(:chunk-address-map vs) cid))
       (log/warn :proximum/sync "Retrying a failed vector chunk write"
                 {:chunk-id cid :error (ex-message failure)})
       (write-chunk-async! vs cid addr
-                          (read-chunk-bytes vs cid n)
-                          n))))
+                          (read-chunk-bytes vs cid n nil)
+                          n))
+    ;; Only now: if the retry could not even start, the failure must stay.
+    (swap! (:pending-writes vs) disj write)))
 
 (defn flush-async!
   "Start writing everything konserve does not have yet, including chunks whose
-   earlier write failed. Returns the pending writes for `await-writes!`."
+   earlier write failed.
+
+   Returns what a commit may refer to once `await-writes!` has succeeded for
+   `:writes`: `:vector-count` vectors, the `:address-map` and, in merkle mode,
+   the `:chunk-hashes`. A vector appended after this call belongs to the next
+   commit; the current address map may already name a chunk for it that nobody
+   has awaited."
   [^VectorStore vs]
   (locking vs
     (retry-failed-writes! vs)
     (flush-write-buffer-async! vs)
-    @(:pending-writes vs)))
+    {:writes @(:pending-writes vs)
+     :vector-count @(:count-atom vs)
+     :address-map @(:chunk-address-map vs)
+     :chunk-hashes (when (:crypto-hash? vs) @(:pending-chunk-hashes vs))}))
 
 (defn await-writes!
   "A channel that delivers `:ok` once `pending` has landed, or a Throwable.
@@ -635,6 +753,20 @@
       (swap! (:pending-writes vs)
              #(reduce disj % (remove writes/failure pending)))
       outcome)))
+
+(defn commit-chunk-hashes!
+  "Chain `chunk-hashes`, as captured by `flush-async!`, onto the commit hash and
+   return it; nil unless in merkle mode."
+  [^VectorStore vs chunk-hashes]
+  (when (:crypto-hash? vs)
+    (locking vs
+      (let [pending @(:pending-chunk-hashes vs)
+            n (count chunk-hashes)]
+        ;; Not at the front any more: an overlapping sync has committed them.
+        (when (and (pos? n) (= chunk-hashes (take n pending)))
+          (swap! (:commit-hash vs) hash-commit chunk-hashes)
+          (reset! (:pending-chunk-hashes vs) (vec (drop n pending)))))
+      @(:commit-hash vs))))
 
 (defn append!
   "Append a vector to the store.
@@ -747,48 +879,38 @@
   ([^VectorStore vs {:keys [crash-point]}]
    ;; Lock to prevent concurrent appends during initial sync phase
    ;; Capture writes and do sync operations under lock
-   (let [writes-to-await (locking vs
-                           (let [current-count @(:count-atom vs)
-                                 ^MappedByteBuffer mmap-buf (:mmap-buf vs)]
+   (let [{:keys [writes chunk-hashes]}
+         (locking vs
+           (let [current-count @(:count-atom vs)
                               ;; 1. Flush partial chunk if any (async)
-                             (flush-async! vs)
-                             (when (= crash-point :after-flush-buffer) (throw-crash! crash-point))
+                 flushed (flush-async! vs)
+                 ^MappedByteBuffer mmap-buf (:mmap-buf vs)]
+             (when (= crash-point :after-flush-buffer) (throw-crash! crash-point))
 
                               ;; 2. Force mmap to disk
-                             (.force mmap-buf)
-                             (when (= crash-point :after-first-force) (throw-crash! crash-point))
+             (.force mmap-buf)
+             (when (= crash-point :after-first-force) (throw-crash! crash-point))
 
                               ;; 3. Update mmap header with current count
-                             (update-header-count! mmap-buf current-count)
-                             (when (= crash-point :after-header-update) (throw-crash! crash-point))
+             (update-header-count! mmap-buf current-count)
+             (when (= crash-point :after-header-update) (throw-crash! crash-point))
 
                               ;; 4. Force mmap again (commits header)
-                             (.force mmap-buf)
-                             (when (= crash-point :after-second-force) (throw-crash! crash-point))
+             (.force mmap-buf)
+             (when (= crash-point :after-second-force) (throw-crash! crash-point))
 
                               ;; Capture writes to wait for (release lock before waiting)
-                             @(:pending-writes vs)))]
+             flushed))]
      ;; 5. Wait for all pending konserve writes asynchronously
      (a/go
        (try
-         (let [outcome (a/<! (await-writes! vs writes-to-await))]
+         (let [outcome (a/<! (await-writes! vs writes))]
            (when (instance? Throwable outcome)
              (throw outcome)))
          (when (= crash-point :after-pending-writes) (throw-crash! crash-point))
 
          ;; 6. Compute commit hash (metadata is stored per-branch in snapshots now)
-         (let [crypto-hash? (:crypto-hash? vs)
-               pending-hashes (when crypto-hash? @(:pending-chunk-hashes vs))
-               parent-hash (when crypto-hash? @(:commit-hash vs))
-               new-commit-hash (when (and crypto-hash? (seq pending-hashes))
-                                 (hash-commit parent-hash pending-hashes))]
-           ;; Update commit-hash atom and atomically remove processed hashes
-           (when crypto-hash?
-             (when new-commit-hash
-               (reset! (:commit-hash vs) new-commit-hash))
-             ;; Atomic removal: drop only the hashes we processed, keep any new ones
-             (swap! (:pending-chunk-hashes vs)
-                    #(vec (drop (count pending-hashes) %)))))
+         (commit-chunk-hashes! vs chunk-hashes)
          (when (= crash-point :after-metadata-write) (throw-crash! crash-point))
 
          ;; Return the VectorStore
@@ -845,6 +967,23 @@
           ;; harmless.
           (compare-and-set! (:expunged vs) expunged {}))))))
 
+(defn stamp-commit!
+  "Record in the mmap header that the file holds `commit-id` with
+   `vector-count` vectors. Call it once the commit is durable; the next open
+   then reads these vectors from the file.
+
+   Leaves the file without a stamp while it still has a vector that this store
+   has expunged. Does nothing when the store is closing: the file may have
+   changed owner, or vectors of this commit may have been erased."
+  [^VectorStore vs commit-id vector-count]
+  (let [^MmapResource resource (:mmap-resource vs)
+        ^MappedByteBuffer buf (:mmap-buf vs)]
+    (locking resource
+      (when-not @(:cleanup-started? vs)
+        (update-header-count! buf vector-count)
+        (update-header-commit! buf (when (empty? @(:expunged vs)) commit-id))
+        (.force buf 0 HEADER-SIZE)))))
+
 (defn- release-mmap-resource!
   [^MmapResource resource]
   (locking resource
@@ -856,7 +995,8 @@
         (.close ^Arena (:arena resource))
         (when @(:delete-on-last? resource)
           (java.nio.file.Files/deleteIfExists
-           (.toPath (File. ^String (:mmap-path resource))))))
+           (.toPath (File. ^String (:mmap-path resource)))))
+        (release-file! (:mmap-path resource) (:claim resource)))
       (erase-expunged-from-mmap! resource)))
   nil)
 
@@ -928,15 +1068,6 @@
             (release-mmap-resource! resource)
             (throw failure)))))))
 
-(defn inherit-expunged!
-  "Take over what `source` has expunged but its mmap still contains, for a store
-   opened on a copy of that mmap."
-  [^VectorStore vs ^VectorStore source]
-  (reset! (:expunged vs) @(:expunged source))
-  (locking (:mmap-resource vs)
-    (erase-expunged-from-mmap! (:mmap-resource vs)))
-  vs)
-
 (def ^:private EXPUNGE-BATCH
   "Chunks that expunge! rewrites at a time. All of them are in memory, 6 MB each
    for 1000 vectors of 1536 dimensions."
@@ -977,10 +1108,9 @@
                              idxs)))]
     (doseq [batch (partition-all EXPUNGE-BATCH by-chunk)]
       (let [pending (locking vs
-                      (swap! (:expunged vs) #(merge-with into % (into {} batch)))
-                      (mapv (fn [[cid _]]
-                              (let [buffered? (= cid (buffered-chunk-id vs))
-                                    write (write-new-chunk-version! vs cid)]
+                      (mapv (fn [[cid chunk-idxs]]
+                              (let [buffered? (= [cid] (buffered-chunk-ids vs))
+                                    write (write-new-chunk-version! vs cid chunk-idxs)]
                                 (when buffered?
                                   (reset! (:write-buffer vs) []))
                                 write))
@@ -1215,34 +1345,6 @@
               dst-file (File. test-dst)]
           (when (.exists src-file) (.delete src-file))
           (when (.exists dst-file) (.delete dst-file)))))))
-
-(defn copy-mmap-for-branch!
-  "Copy mmap file for a new branch using reflink if supported.
-
-   Args:
-     src-path        - Source mmap file path
-     dst-path        - Destination mmap file path
-     reflink-supported - Boolean indicating if reflink is supported
-
-   Returns:
-     {:copied true, :reflink true/false} on success
-     Throws on failure."
-  [^String src-path ^String dst-path reflink-supported]
-  (let [src-file (File. src-path)]
-    (when-not (.exists src-file)
-      (throw (ex-info "Source mmap file does not exist" {:src-path src-path})))
-
-    (let [cp-args (if reflink-supported
-                    ["cp" "--reflink=auto" src-path dst-path]
-                    ["cp" src-path dst-path])
-          proc (.start (ProcessBuilder. ^java.util.List cp-args))
-          exit-code (.waitFor proc)]
-      (when-not (zero? exit-code)
-        (throw (ex-info "Failed to copy mmap file"
-                        {:src-path src-path
-                         :dst-path dst-path
-                         :exit-code exit-code})))
-      {:copied true :reflink reflink-supported})))
 
 (defn branch-mmap-path
   "Generate an mmap file path for a specific branch.
