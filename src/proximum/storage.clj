@@ -133,7 +133,7 @@
                                           {:resolve-storage (fn [_] @storage-atom)
                                            :resolve-cmp (constantly nil)
                                            :default-bf branching-factor})
-                        {:index 0})}))
+                        {:index 0 :incl-metadata? false})}))
 
 ;;; Index Configuration
 
