@@ -230,3 +230,18 @@
           restored (storage/restore-address-pss root *storage*)
           result (storage/address-pss-to-map restored)]
       (is (= m result)))))
+
+(deftest a-store-of-our-own-writes-cbor-unless-told-otherwise
+  (doseq [[encoding expected] [[nil :BoringSerializer]
+                               [{:serializer :FressianSerializer} :FressianSerializer]]]
+    (let [dir (str (java.nio.file.Files/createTempDirectory
+                    "proximum-storage-" (make-array java.nio.file.attribute.FileAttribute 0)))
+          config (cond-> {:backend :file :id (random-uuid) :path (str dir "/store")}
+                   encoding (assoc-in [:config :encoding] encoding))]
+      (try
+        (k/release-store config (storage/create-store-sync config) {:sync? true})
+        (let [store (storage/connect-store-sync config)]
+          (is (= expected (:default-serializer store)))
+          (k/release-store config store {:sync? true}))
+        (finally
+          (run! #(.delete ^java.io.File %) (reverse (file-seq (java.io.File. dir)))))))))

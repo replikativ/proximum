@@ -381,12 +381,34 @@
         (dissoc :opts)
         (assoc :id cfg-id))))
 
+(defn- cbor-by-default
+  "`store-config`, writing CBOR in every tier that names no serializer. What is
+  already stored is read by the serializer that wrote it. The memory backend
+  keeps values as they are."
+  [{:keys [backend] :as store-config}]
+  (cond-> store-config
+    (:frontend-config store-config) (update :frontend-config cbor-by-default)
+    (:backend-config store-config)  (update :backend-config cbor-by-default)
+    (not (or (#{:memory :tiered} backend)
+             (:default-serializer store-config)
+             (get-in store-config [:config :encoding :serializer])))
+    (assoc-in [:config :encoding :serializer] :BoringSerializer)))
+
+(defn- opened-config [store-config]
+  (when-not (map? store-config)
+    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
+  (cbor-by-default (dissoc store-config :opts)))
+
 (defn connect-store-sync
   "Connect to a Konserve store using the unified :backend dispatch API.
 
-  Forces opts {:sync? true} regardless of the incoming config.
+  Forces opts {:sync? true} regardless of the incoming config. The store writes
+  CBOR unless the config names a serializer, and reads Fressian as well.
   Returns a store (not a channel)."
   [store-config]
-  (when-not (map? store-config)
-    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
-  (k/connect-store (dissoc store-config :opts) {:sync? true}))
+  (k/connect-store (opened-config store-config) {:sync? true}))
+
+(defn create-store-sync
+  "Create a Konserve store, as `connect-store-sync` connects to one."
+  [store-config]
+  (k/create-store (opened-config store-config) {:sync? true}))

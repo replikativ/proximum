@@ -462,47 +462,6 @@
       :else                 (max base 200))))
 
 ;; -----------------------------------------------------------------------------
-;; Store Connection Helpers
-
-(defn- ->uuid
-  "Best-effort conversion to UUID."
-  [x]
-  (cond
-    (instance? java.util.UUID x) x
-    (string? x) (try
-                  (java.util.UUID/fromString x)
-                  (catch Exception _ nil))
-    :else nil))
-
-(defn- normalize-store-config
-  "Validate and normalize a Konserve store-config."
-  [store-config]
-  (when-not (map? store-config)
-    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
-  (let [cfg-id (->uuid (:id store-config))]
-    (when-not cfg-id
-      (throw (ex-info "Konserve :id (UUID) is required in :store-config"
-                      {:store-config store-config
-                       :hint "Add :id #uuid \"...\" (or a UUID string) to your store config"})))
-    (-> store-config
-        (dissoc :opts)
-        (assoc :id cfg-id))))
-
-(defn- connect-store-sync
-  "Connect to a Konserve store synchronously."
-  [store-config]
-  (when-not (map? store-config)
-    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
-  (k/connect-store (dissoc store-config :opts) {:sync? true}))
-
-(defn- create-store-sync
-  "Create a Konserve store synchronously."
-  [store-config]
-  (when-not (map? store-config)
-    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
-  (k/create-store (dissoc store-config :opts) {:sync? true}))
-
-;; -----------------------------------------------------------------------------
 ;; PersistentEdgeIndex Integration
 
 (defn create-edge-store
@@ -1456,14 +1415,14 @@
                              :hint (str "A vector costs dim*4 bytes and the mapping is limited to "
                                         "2GiB, so dim " dim " allows at most " dim-max-capacity
                                         " vectors")})))
-        store-config (when store-config (normalize-store-config store-config))
+        store-config (when store-config (storage/normalize-store-config store-config))
         M0 (* 2 M)
         ml (/ 1.0 (Math/log M))
         ef-c (or ef-construction (recommended-ef-construction capacity M))
         ef-s (or ef-search (recommended-ef-search 10 capacity))
         max-level-int (or max-levels 16)
         base-store (or store
-                       (when store-config (create-store-sync store-config))
+                       (when store-config (storage/create-store-sync store-config))
                        (throw (ex-info "A Konserve store is required"
                                        {:hint "Pass either :store (instance) or :store-config (map including :id)"})))
 
