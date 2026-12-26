@@ -11,12 +11,14 @@
   - Branch address = hash of child addresses (merkle)
   - Leaf address = hash of keys
   - Root address IS the merkle root - no separate hash tracking needed"
-  (:require [clojure.core.cache :as cache]
+  (:require [boring.core :as boring]
+            [clojure.core.cache :as cache]
             [konserve.core :as k]
             [konserve.utils :as k-utils]
-            [konserve.serializers :refer [fressian-serializer]]
+            [konserve.serializers :refer [boring-serializer fressian-serializer]]
             [hasch.core :as hasch]
             [org.replikativ.persistent-sorted-set :as pss]
+            [org.replikativ.persistent-sorted-set.cbor :as pss-cbor]
             [org.replikativ.persistent-sorted-set.fressian :as pss-fress])
   (:import [org.fressian.handlers WriteHandler ReadHandler]
            [org.replikativ.persistent_sorted_set IStorage Leaf Branch ANode Settings PersistentSortedSet]
@@ -120,6 +122,19 @@
       {PersistentSortedSet {pss-fress/set-tag (pss-fress/root-write-handler)}}  ; pss/set
       pss-fress/write-handlers)}))                                ; pss/leaf + pss/branch
 
+(defn- node-serializers
+  "The serializers of a store that keeps our nodes. The store decides which one
+   writes; Datahike's writes CBOR. A blob is read by the one that wrote it."
+  [storage-atom]
+  (let [{:keys [read-handlers write-handlers]} (create-fressian-handlers storage-atom)]
+    {:FressianSerializer (fressian-serializer read-handlers write-handlers)
+     :BoringSerializer (boring-serializer
+                        (pss-cbor/install (boring/tag-registry)
+                                          {:resolve-storage (fn [_] @storage-atom)
+                                           :resolve-cmp (constantly nil)
+                                           :default-bf branching-factor})
+                        {:index 0 :incl-metadata? false})}))
+
 ;;; Index Configuration
 
 (defn index-config
@@ -197,13 +212,8 @@
   ([store] (create-storage store {}))
   ([store {:keys [cache-size crypto-hash?] :or {cache-size 10000 crypto-hash? false}}]
    (let [storage-atom (atom nil)
-         handlers (create-fressian-handlers storage-atom)
          config {:crypto-hash? crypto-hash?}
-         store (assoc store
-                      :serializers {:FressianSerializer
-                                    (fressian-serializer
-                                     (:read-handlers handlers)
-                                     (:write-handlers handlers))})
+         store (k/assoc-serializers store (node-serializers storage-atom))
          storage (->CachedStorage
                   store
                   config
@@ -371,12 +381,34 @@
         (dissoc :opts)
         (assoc :id cfg-id))))
 
+(defn- cbor-by-default
+  "`store-config`, writing CBOR in every tier that names no serializer. What is
+  already stored is read by the serializer that wrote it. The memory backend
+  keeps values as they are."
+  [{:keys [backend] :as store-config}]
+  (cond-> store-config
+    (:frontend-config store-config) (update :frontend-config cbor-by-default)
+    (:backend-config store-config)  (update :backend-config cbor-by-default)
+    (not (or (#{:memory :tiered} backend)
+             (:default-serializer store-config)
+             (get-in store-config [:config :encoding :serializer])))
+    (assoc-in [:config :encoding :serializer] :BoringSerializer)))
+
+(defn- opened-config [store-config]
+  (when-not (map? store-config)
+    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
+  (cbor-by-default (dissoc store-config :opts)))
+
 (defn connect-store-sync
   "Connect to a Konserve store using the unified :backend dispatch API.
 
-  Forces opts {:sync? true} regardless of the incoming config.
+  Forces opts {:sync? true} regardless of the incoming config. The store writes
+  CBOR unless the config names a serializer, and reads Fressian as well.
   Returns a store (not a channel)."
   [store-config]
-  (when-not (map? store-config)
-    (throw (ex-info ":store-config must be a map" {:store-config store-config})))
-  (k/connect-store (dissoc store-config :opts) {:sync? true}))
+  (k/connect-store (opened-config store-config) {:sync? true}))
+
+(defn create-store-sync
+  "Create a Konserve store, as `connect-store-sync` connects to one."
+  [store-config]
+  (k/create-store (opened-config store-config) {:sync? true}))

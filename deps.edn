@@ -7,8 +7,10 @@
  ;; For Maven Central deployment, use published dependencies:
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
         org.replikativ/persistent-sorted-set {:mvn/version "0.5.142"}
-        org.replikativ/konserve {:mvn/version "0.9.375"}
-        org.replikativ/hasch {:mvn/version "0.3.96"}
+        org.replikativ/konserve {:mvn/version "0.9.427"}
+        ;; CBOR handlers for tree nodes; konserve writes with the same codec
+        org.replikativ/boring {:mvn/version "0.1.45"}
+        org.replikativ/hasch {:mvn/version "0.4.105"}
         com.clojure-goes-fast/clj-memory-meter {:mvn/version "0.3.0"}
         org.clojure/core.cache {:mvn/version "1.1.234"}
         ;; Malli for API specification and validation

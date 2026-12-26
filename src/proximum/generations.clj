@@ -208,17 +208,17 @@
    generation-config
    (or store
        (when store-config
-         (let [config (dissoc (storage/normalize-store-config store-config) :opts)]
+         (let [config (storage/normalize-store-config store-config)]
            (if (k/store-exists? config {:sync? true})
-             (k/connect-store config {:sync? true})
+             (storage/connect-store-sync config)
              (try
-               (k/create-store config {:sync? true})
+               (storage/create-store-sync config)
                (catch Throwable creation-failure
                  ;; Another bootstrap may have won between exists? and create.
                  ;; Only recover when the store demonstrably exists now; a real
                  ;; creation failure must retain its original cause.
                  (if (k/store-exists? config {:sync? true})
-                   (k/connect-store config {:sync? true})
+                   (storage/connect-store-sync config)
                    (throw creation-failure)))))))
        (throw (ex-info "Generation config requires :store or :store-config"
                        {:reason :generation-requires-storage})))))

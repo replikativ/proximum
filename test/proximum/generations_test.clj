@@ -6,6 +6,7 @@
             [konserve.core :as k]
             [konserve.gc-guard :as guard]
             [konserve.protocols :as kp]
+            [konserve.store :as ks]
             [proximum.core :as core]
             [proximum.generations :as generations]
             [proximum.protocols :as p]
@@ -288,6 +289,36 @@
         (a/<!! (generations/close-view! sealed-2))
         (a/<!! (generations/close-view! sealed-3))
         (delete-tree! dir)))))
+
+(deftest a-generation-is-written-as-its-store-writes
+  (doseq [serializer [:FressianSerializer :BoringSerializer]
+          crypto-hash? [false true]]
+    (testing [serializer crypto-hash?]
+      (let [dir (temp-dir)
+            store-config {:backend :file :id (random-uuid) :path (str dir "/store")
+                          :config {:encoding {:serializer serializer}}}
+            entries (for [i (range 1200)] [i [(float i) (float (- i))]])
+            config (fn [store mmap]
+                     {:type :hnsw :dim 2 :capacity 2000 :crypto-hash? crypto-hash?
+                      :store store :mmap-dir (str dir "/" mmap)})
+            store (ks/create-store store-config {:sync? true})]
+        (try
+          (let [sealed (seal-all! (config store "written") entries)
+                root (generations/generation-id sealed)
+                _ (a/<!! (generations/close-view! sealed))
+                _ (ks/release-store store-config store {:sync? true})
+                again (ks/connect-store store-config {:sync? true})]
+            (try
+              (let [opened (generations/open-generation (config again "read") root)
+                    index (generations/generation-index opened)]
+                (try
+                  (is (= 1200 (core/count-vectors index)))
+                  (is (every? (fn [[id v]] (= v (vec (core/get-vector index id)))) entries))
+                  (is (= 700 (:id (first (core/search index (float-array [700 -700]) 1)))))
+                  (is (seq (generations/reachable-keys index root)))
+                  (finally (a/<!! (generations/close-view! opened)))))
+              (finally (ks/release-store store-config again {:sync? true}))))
+          (finally (delete-tree! dir)))))))
 
 (deftest an-empty-crypto-generation-does-not-replace-datahikes-empty-leaf
   (let [dir (temp-dir)
