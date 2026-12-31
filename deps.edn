@@ -67,6 +67,15 @@
   {:override-deps {org.replikativ/yggdrasil {:mvn/version "0.5.74"}
                    org.replikativ/konserve {:mvn/version "0.9.428"}}}
 
+  :worlds
+  {:extra-paths ["integration/worlds"]
+   :extra-deps {org.replikativ/spindel {:mvn/version "0.3.244"}}
+   :jvm-opts ["--add-modules=jdk.incubator.vector" "--enable-native-access=ALL-UNNAMED"]
+   :override-deps {org.replikativ/yggdrasil {:mvn/version "0.5.79"}
+                   org.replikativ/konserve {:mvn/version "0.9.431"}
+                   org.replikativ/persistent-sorted-set {:mvn/version "0.5.156"}
+                   org.replikativ/partial-cps {:mvn/version "0.1.82"}}}
+
   :test {:extra-paths ["test"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1" :git/sha "dfb30dd"}}

@@ -48,6 +48,7 @@ jobs:
           command: |
             clojure -P -M:dev:test:build
             clojure -P -M:yggdrasil-0.5:test
+            clojure -P -M:worlds:test
             clojure -P -M:java-integration:java-test
       - save_cache:
           paths:
@@ -99,6 +100,11 @@ jobs:
       - run:
           name: Check adapter with Yggdrasil 0.5
           command: clojure -M:yggdrasil-0.5:test -n proximum.yggdrasil-test
+      - run:
+          name: Check dedicated generation ownership and Spindel restart
+          command: |
+            clojure -M:worlds:test -d integration/worlds -n proximum.private-worlds-test
+            bash integration/worlds/recovery.sh
       - store_test_results:
           path: target/test-results
 
