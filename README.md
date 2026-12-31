@@ -332,6 +332,13 @@ store.sync()
 
 ## Integrations
 
+### Spindel and Yggdrasil
+
+The optional [private vector world adapter](docs/PRIVATE_WORLDS.md)
+opens exact immutable generations for queries, isolated writes and
+recoverable review. It requires a new dedicated store and exclusive host
+ownership. The seed stays fixed.
+
 ### Spring AI
 
 ```java
