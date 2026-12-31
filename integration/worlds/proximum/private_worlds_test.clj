@@ -1,8 +1,10 @@
 (ns proximum.private-worlds-test
-  (:require [clojure.java.io :as io]
+  (:require [clojure.core.async :as a]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [konserve.core :as k]
             [proximum.core :as px]
+            [proximum.edges :as edges]
             [proximum.generations :as g]
             [proximum.storage :as storage]
             [proximum.world-model :as model]
@@ -70,12 +72,12 @@
                        protected (choose (filterv (model/live after) next-ids))
                        values (get-in after [:values protected])]
                    (is (= (set (keys (dissoc (:roots after) :seed))) (p/root-names s)))
-                   (is (= (model/incoming after) (get-in @(:cache s) [:index :refs])))
                    (when (zero? (mod i 12)) (cp/collect! s))
                    (p/with-checkpoint s protected
                      (fn [idx]
                        (is (= (count values) (px/count-vectors idx)))
                        (doseq [[key value] values] (is (= value (read-vector idx key))))))
+                   (is (= (model/incoming after) (get-in @(:cache s) [:index :refs])))
                    (recur (inc i) after next-ids))))
              (p/release! s (p/root-names s))
              (cp/collect! s)
@@ -123,6 +125,7 @@
          (p/release! s ["next"])
          (cp/collect! s)
          (is (= ::p/version-gone (reason #(p/as-of s b))))
+         (is (= ::p/version-gone (reason #(p/retain! s "rescue" b))))
          (is (= #{"lease"} (set (.list (io/file workspace))))))))))
 
 (deftest native-fence-and-lease
@@ -234,6 +237,7 @@
          (is (some? key))
          (k/dissoc store key opts)
          (is (= ::p/version-gone (reason #(p/as-of s b))))
+         (is (= ::p/version-gone (reason #(p/retain! s "rescue" b))))
          (is (= ::p/version-gone (reason #(p/includes-checkpoint? s b base))))
          (is (= ::p/version-gone (reason #(cp/collect! s))))
          (is (k/exists? store d opts))))
@@ -256,13 +260,18 @@
                              base (range 128))]
              (is (= [base] @cold))
              (is (= 2 (count (.list (io/file workspace)))))
-             (let [peer (add! s "peer" base 900)]
-               (is (= [base base] @cold))
+             (let [last-warm (add! s "limit" tip 128)
+                   _ (is (nil? @(:tip s)))
+                   _ (is (= #{"lease"} (set (.list (io/file workspace)))))
+                   resumed (add! s "resumed" last-warm 129)
+                   peer (add! s "peer" base 900)]
+               (is (= [base last-warm base] @cold))
+               (is (= 130 (p/with-checkpoint s resumed px/count-vectors)))
                (is (= 2 (count (.list (io/file workspace)))))
                (is (= 128 (p/with-checkpoint s tip px/count-vectors)))
                (is (nil? (p/with-checkpoint s peer #(read-vector % 127))))
                (is (= [900.0 -900.0] (p/with-checkpoint s peer #(read-vector % 900)))))
-             (p/release! s ["peer" "step127"])
+             (p/release! s ["peer" "step127" "limit" "resumed"])
              (is (= #{"lease"} (set (.list (io/file workspace))))))))))))
 
 (deftest interrupted-seed-stays-fenced
@@ -301,6 +310,9 @@
          (p/release! s ["b"])
          (k/dissoc store b opts)
          (is (= ::p/version-gone (reason #(p/includes-checkpoint? s c base))))
+         (is (= ::p/version-gone (reason #(p/retain! s "rescue" b))))
+         (is (= ::p/version-gone (reason #(add! s "bad" c 3))))
+         (is (nil? @(:tip s)))
          (is (= ::p/version-gone (reason #(cp/collect! s))))
          (is (= #{"c"} (p/root-names s)))))
      (is (= ::p/version-gone (reason #(cp/reopen! args)))))))
@@ -313,3 +325,48 @@
        (is (= ::cp/invalid-layout (reason #(cp/create! (assoc args :workspace nested) settings))))
        (is (not (.exists (io/file nested))))
        (is (empty? (k/keys store opts)))))))
+
+(deftest unsafe-files-fail-before-enrollment
+  (trial
+   :file
+   (fn [{:keys [store] :as args}]
+     (let [unsafe (assoc-in args [:store :config :sync-blob?] false)]
+       (is (= ::cp/unsafe-storage (reason #(cp/create! unsafe settings))))
+       (is (empty? (k/keys store opts)))))))
+
+(deftest failed-setup-drains-submitted-edge-writes
+  (trial
+   :file
+   (fn [args]
+     (with-open [s (configured (cp/create! args settings))]
+       (let [put k/assoc
+             flush-edges edges/flush-dirty-chunks-async!
+             pending (a/promise-chan)
+             accepted (promise)
+             raised (promise)
+             seed (p/checkpoint-id s)]
+         (with-redefs [k/assoc (fn [store key & more]
+                                 (if (and (vector? key) (= :edges (first key)))
+                                   (do (deliver accepted true) pending)
+                                   (apply put store key more)))
+                       edges/flush-dirty-chunks-async!
+                       (fn [& args]
+                         (apply flush-edges args)
+                         (deliver raised true)
+                         (throw (ex-info "after dispatch" {:type ::injected})))]
+           (let [attempt (future
+                           (reason #(p/write-at! s "fail" seed
+                                                 (fn [w]
+                                                   (g/put! w :a (float-array [1 2]))
+                                                   (g/put! w :b (float-array [3 4]))
+                                                   :ok))))]
+             (try
+               (is (= true (deref raised 10000 :timeout)))
+               (is (= true (deref accepted 1000 :timeout)))
+               (is (= :waiting (deref attempt 200 :waiting)))
+               (is (= ::cp/busy (reason #(cp/collect! s))))
+               (finally (a/put! pending [nil :ok])))
+             (is (= ::injected (deref attempt 10000 :timeout)))))
+         (p/release! s ["fail"])
+         (cp/collect! s)
+         (is (empty? (p/root-names s))))))))

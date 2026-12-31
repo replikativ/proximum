@@ -93,7 +93,9 @@ retained. Releasing a name does not automatically collect its bytes.
 The per-owner reachability index is disposable. Each name and each live
 child contributes one incoming edge. Incremental changes acquire before
 releasing. The owner installs a new index only for the revision returned
-by a successful directory write. Reopen and collection recompute the
+by a successful directory write. A failed observation invalidates
+cached evidence. Before the next mutation the owner discards the native
+tip and verifies all protected generation data. Reopen and collection recompute the
 graph from the durable directory. Reusing a protected intermediate
 version requires no history scan.
 
@@ -102,8 +104,12 @@ version requires no history scan.
 The most recently installed private writer leaves one disposable native
 view for a linear successor. Exactly one writer may take it. A sibling,
 a cold writer or a reader restores its own generation from Konserve.
+A native child still links the old logical vector store after closing
+its mmap lease. To bound this chain the owner retains at most 128
+successive children, drops the next tip and restores a new mapping on
+demand. This periodic restoration can read the full vector store.
 Moving to an unrelated tip, releasing its last protection, collection
-or close discards the cached view. Sequential edits still pay for dirty
+or close also discards the cached view. Sequential edits still pay for dirty
 chunks, native sealing and the directory rewrite. Reopening, checking
 recovery ancestry and collecting traverse the retained graph. Each scan
 can visit shared persistent trees through several distinct generations.

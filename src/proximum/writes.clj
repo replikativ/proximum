@@ -11,6 +11,11 @@
   (:require [clojure.core.async :as a]
             [konserve.core :as k]))
 
+(def ^:dynamic *submitted*
+  "Optional private-operation journal for draining accepted writes on
+   synchronous setup failure, even before a flush can return its handles."
+  nil)
+
 (defn start!
   "Write an immutable chunk asynchronously and return the pending write, a map
    of `info` and `:result`. The result is a promise channel, so that several
@@ -30,7 +35,9 @@
                            :else :ok))))
       (catch Throwable failure
         (a/put! result failure)))
-    (assoc info :store-key store-key :result result)))
+    (let [write (assoc info :store-key store-key :result result)]
+      (when *submitted* (swap! *submitted* conj write))
+      write)))
 
 (defn failure
   "The Throwable of a finished, failed write; nil while it runs or when it

@@ -9,6 +9,7 @@
             [konserve.protocols :as kp]
             [konserve.utils :as ku]
             [proximum.generations :as g]
+            [proximum.writes :as writes]
             [yggdrasil.history :as history]
             [yggdrasil.protocols :as p])
   (:import [konserve.filestore BackingFilestore]
@@ -22,6 +23,9 @@
 (def ^:private opts {:sync? true})
 (def ^:private layout ::generations-v1)
 (def ^:private registry #{::directory})
+;; Each native VectorStore links its linear parent, including after close.
+;; Limit the chain held by the single reusable tip.
+(def ^:private max-depth 128)
 
 (defn- refuse! [why]
   (throw (ex-info (name why) {:type why})))
@@ -70,7 +74,7 @@
     (when-not (= info (local-store store)) (refuse! ::replaced))
     (fs/cleanup-staging! store {:exclusive? true :directory-id (:directory-id info)})))
 
-(defn- access [{:keys [^ReentrantReadWriteLock lifecycle ^FileLock lease dir inode scope store]} mode f]
+(defn- access [{:keys [^ReentrantReadWriteLock lifecycle ^FileLock lease dir inode scope store active cache]} mode f]
   (let [lock (if (= mode :shared) (.readLock lifecycle) (.writeLock lifecycle))]
     (when-not (.tryLock lock) (refuse! ::busy))
     (try
@@ -79,6 +83,11 @@
         (when-not (and (= inode (dir-id dir)) (= (:file scope) (local-store store)))
           (refuse! ::replaced)))
       (f)
+      (catch Throwable failure
+        ;; A failed restore or inclusion check can reveal loss of a previously
+        ;; verified immutable object. Never reuse that evidence or its mmap.
+        (locking active (reset! cache nil))
+        (throw failure))
       (finally (.unlock lock)))))
 
 (defn- authority [{:keys [store scope seed]}]
@@ -143,16 +152,18 @@
 ;; with a writer. Always called under active or exclusive lifecycle access.
 (defn- replace-tip! [{:keys [tip]} view]
   (when-let [previous (first (reset-vals! tip view))]
-    (drain! (g/close-view! previous))))
+    (drain! (g/close-view! (:view previous)))))
 
 (defn- current! [{:keys [cache] :as s}]
   (let [[roots rev] (authority s)
         prior @cache
         index (if (= rev (:rev prior)) (:index prior)
-                  (let [fresh (rebuild s roots)]
+                  (do
                     (replace-tip! s nil)
-                    (reset! cache {:rev rev :index fresh})
-                    fresh))]
+                    (let [fresh (rebuild s roots)]
+                      (mark! s fresh)
+                      (reset! cache {:rev rev :index fresh})
+                      fresh)))]
     [roots rev index]))
 
 (defn- change! [{:keys [active cache] :as s} transition]
@@ -163,7 +174,7 @@
         (let [draft (history/move index roots next-roots (partial discover s))
               next-rev (install! s rev next-roots)]
           (reset! cache {:rev next-rev :index draft})
-          (when-let [view @(:tip s)]
+          (when-let [{:keys [view]} @(:tip s)]
             (when-not (contains? (:refs draft) (g/generation-id view))
               (replace-tip! s nil)))))))
   nil)
@@ -190,19 +201,21 @@
                 (let [[_ _ index] (current! s)]
                   (protected! (:parents index) id)
                   (snapshot! s id)
-                  (when (and writing? (= id (some-> @tip g/generation-id)))
+                  (when (and writing? (= id (some-> @tip :view g/generation-id)))
                     (first (reset-vals! tip nil)))))
-        view (or reuse
+        view (or (:view reuse)
                  (try (g/open-generation (select-keys s [:store :mmap-dir]) id)
                       (catch Exception e (throw (p/gone id e)))))]
     (try
       (when-not (= id (g/generation-id view)) (throw (p/gone id)))
-      (f (g/generation-index view))
+      (if writing?
+        (f (g/generation-index view) (inc (:depth reuse 0)))
+        (f (g/generation-index view)))
       (finally (drain! (g/close-view! view))))))
 
 (defn- view! [s id f] (visit! s id false f))
 
-(defn- capture! [builder edit publish keep]
+(defn- seal! [builder edit publish keep]
   (let [sealed (volatile! nil) acknowledged (volatile! false)]
     (try
       (let [result (edit builder)
@@ -223,20 +236,35 @@
             (drain! (g/discard! generation)))
           (drain! (g/discard! builder)))))))
 
+(defn- capture! [builder edit publish keep]
+  ;; A synchronous failure during flush setup can happen after dispatch
+  ;; and before the native index records all pending edge writes.
+  (binding [writes/*submitted* (atom [])]
+    (try
+      (seal! builder edit publish keep)
+      (catch Throwable failure
+        (try
+          (drain! (writes/await-all @writes/*submitted*))
+          (catch Throwable pending (.addSuppressed failure pending)))
+        (throw failure)))))
+
 (defn- write! [{:keys [active] :as s} slot base f]
   (locking active
     (hold! s slot base)
     (swap! active conj slot))
   (try
     (visit! s base true
-            (fn [index]
+            (fn [index depth]
               (capture! (g/begin-generation index) f
                         (fn [id]
                           (when-not (= #{base} (:parents (snapshot! s id))) (throw (p/gone id)))
                           (change! s (fn [roots _]
                                        (when-not (= base (get roots slot)) (refuse! ::lost-hold))
                                        (assoc roots slot id))))
-                        (fn [view] (locking active (replace-tip! s view))))))
+                        (when (<= depth max-depth)
+                          (fn [view]
+                            (locking active
+                              (replace-tip! s {:view view :depth depth})))))))
     (catch clojure.lang.ExceptionInfo e
       ;; Only the initial reservation can confer a definite collision.
       (if (= ::p/root-exists (:type (ex-data e)))
@@ -340,6 +368,13 @@
     (when file
       (let [path (io/file (:path file))
             data (.toPath (.getCanonicalFile path))]
+        (let [{:keys [lock-blob? sync-blob? in-place? allow-unsafe-directory-sync?]} (:config store)]
+          (when-not (and (= :machine (k/conditional-write-domain store))
+                         (true? lock-blob?) (true? sync-blob?) (false? in-place?)
+                         (not allow-unsafe-directory-sync?)
+                         (nil? (get-in store [:backing :filesystem]))
+                         (nil? (get-in store [:backing :detected-old-blobs])))
+            (refuse! ::unsafe-storage)))
         (when-not (and (= (:path file) (str data))
                        (not (.startsWith dir data)) (not (.startsWith data dir)))
           (refuse! ::invalid-layout))))
