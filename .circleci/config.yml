@@ -41,22 +41,26 @@ jobs:
       - install-clojure
       - restore_cache:
           keys:
-            - v2-dependencies-{{ checksum "deps.edn" }}
-            - v2-dependencies-
+            - v3-dependencies-{{ checksum "deps.edn" }}
+            - v3-dependencies-
       - run:
           name: Download dependencies
           command: |
             clojure -P -M:dev:test:build
             clojure -P -M:yggdrasil-0.5:test
+            clojure -P -M:java-integration:java-test
       - save_cache:
           paths:
             - ~/.m2
             - ~/.gitlibs
-          key: v2-dependencies-{{ checksum "deps.edn" }}
+          key: v3-dependencies-{{ checksum "deps.edn" }}
       - persist_to_workspace:
           root: ~/
           paths:
             - repo
+            # Each job has a fresh home. Share resolved artifacts only.
+            - .m2/repository
+            - .gitlibs/libs
 
   build:
     executor: clojure-java22
