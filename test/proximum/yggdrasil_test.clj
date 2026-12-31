@@ -8,7 +8,9 @@
             [proximum.hnsw]  ;; register :hnsw multimethod
             [yggdrasil.compliance :as compliance]
             [yggdrasil.protocols :as yp])
-  (:import [java.io File]))
+  (:import [java.io File]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]))
 
 (defn- delete-dir-recursive [path]
   (let [dir (File. path)]
@@ -21,8 +23,7 @@
   (atom []))
 
 (defn- temp-dir []
-  (let [path (str "/tmp/proximum-ygg-test-" (System/nanoTime))]
-    (.mkdirs (File. path))
+  (let [path (str (Files/createTempDirectory "proximum-ygg-test-" (make-array FileAttribute 0)))]
     (swap! created-dirs conj path)
     path))
 
@@ -148,6 +149,40 @@
     (compliance/test-checkout fix)
     (compliance/test-branch-isolation fix)
     (compliance/test-delete-branch fix)))
+
+(deftest branch-from-an-explicit-source
+  (let [{:keys [create-system commit write-entry read-entry]} (make-fixture)
+        first-value (commit (write-entry (create-system) "a" 1) "first")
+        a (yp/snapshot-id first-value)
+        head (commit (write-entry first-value "b" 2) "second")
+        b (yp/snapshot-id head)
+        old (yp/as-of head a)]
+    (try
+      (doseq [system [first-value old]]
+        (is (= #{} (yp/parent-ids system)))
+        (is (= [a] (yp/history system))))
+      (is (= [b a] (yp/history head)))
+      (doseq [[system from branch expected value]
+              [[old :main :latest b 2]
+               [head a :historical a nil]]]
+        (yp/branch! system branch from)
+        (let [fork (yp/checkout system branch)]
+          (try
+            (is (= #{expected} (yp/parent-ids fork)))
+            (is (= 1 (read-entry fork "a")))
+            (is (= value (read-entry fork "b")))
+            (finally (a/<!! (py/close! fork))))))
+      (testing "a refused fork releases the temporary source and leaves the caller open"
+        (let [source (atom nil)
+              restore p/restore-index]
+          (with-redefs [p/restore-index (fn [& args] (reset! source (apply restore args)))]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Branch already exists"
+                                  (yp/branch! head :historical a))))
+          (is (some? @(:close-result (p/vector-storage @source))))
+          (is (= 2 (read-entry head "b")))))
+      (finally
+        (a/<!! (py/close! old))
+        (a/<!! (py/close! head))))))
 
 (deftest graphable-tests
   (let [fix (make-fixture)]

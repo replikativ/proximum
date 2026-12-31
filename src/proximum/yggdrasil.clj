@@ -24,12 +24,20 @@
     s
     (java.util.UUID/fromString (str s))))
 
+(defn- close-index! [idx]
+  (let [result (some-> (p/close! idx) a/<!!)]
+    (when (instance? Throwable result)
+      (throw result))))
+
 (defrecord ProximumSystem [idx mmap-dir system-name]
   yp/SystemIdentity
   (system-id [_] (or system-name "proximum"))
   (system-type [_] :proximum)
   (capabilities [_]
-    (t/->Capabilities true true true true false false))
+    ;; The positional constructor grew extra fields in newer Yggdrasil releases.
+    (t/map->Capabilities {:snapshotable true :branchable true :graphable true :mergeable true
+                          :overlayable false :watchable false :garbage-collectable false
+                          :addressable false :committable false}))
 
   yp/Snapshotable
   (snapshot-id [_]
@@ -37,12 +45,9 @@
       (str c)))
 
   (parent-ids [_]
-    (when-let [edge-store (p/raw-storage idx)]
-      (let [branch (p/current-branch idx)
-            snapshot (k/get edge-store branch nil {:sync? true})]
-        (if snapshot
-          (set (map str (:parents snapshot #{})))
-          #{}))))
+    (if-let [commit (p/current-commit idx)]
+      (into #{} (map str) (:parents (versioning/commit-info idx commit)))
+      #{}))
 
   (as-of [this snap-id] (yp/as-of this snap-id nil))
   (as-of [_ snap-id _opts]
@@ -75,23 +80,22 @@
     (p/current-branch idx))
 
   (branch! [this bname]
-    (let [branch-kw (keyword (clojure.core/name bname))
-          forked-idx (versioning/branch! idx branch-kw)]
-      (p/close! forked-idx)
-      this))
+    (close-index! (versioning/branch! idx (keyword (name bname))))
+    this)
 
   (branch! [this bname from] (yp/branch! this bname from nil))
   (branch! [this bname from _opts]
-    (let [branch-kw (keyword (clojure.core/name bname))
-          from-uuid (uuid-from-str from)
-          edge-store (p/raw-storage idx)
-          source-idx (writing/load-commit nil from-uuid
-                                          :store edge-store
-                                          :mmap-dir mmap-dir)
-          forked-idx (versioning/branch! source-idx branch-kw)]
-      (p/close! forked-idx)
-      (p/close! source-idx)
-      this))
+    ;; An explicit branch names its live head, even from a historical view.
+    ;; Only the restored source is ours to close if branch creation fails.
+    (let [store (p/raw-storage idx)
+          source (if (keyword? from)
+                   (writing/load nil :branch from :store store :mmap-dir mmap-dir)
+                   (writing/load-commit nil (uuid-from-str from)
+                                        :store store :mmap-dir mmap-dir))]
+      (try
+        (close-index! (versioning/branch! source (keyword (name bname))))
+        this
+        (finally (close-index! source)))))
 
   (delete-branch! [this bname] (yp/delete-branch! this bname nil))
   (delete-branch! [this bname _opts]
@@ -114,7 +118,8 @@
   yp/Graphable
   (history [this] (yp/history this {}))
   (history [_ opts]
-    (let [commits (versioning/history idx)
+    ;; A historical view can be behind the live branch or outlive it.
+    (let [commits (versioning/history idx (p/current-commit idx))
           ids (mapv #(str (:commit-id %)) commits)
           ids (if-let [limit (:limit opts)]
                 (vec (take limit ids))

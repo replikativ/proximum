@@ -270,28 +270,21 @@
 (defn history
   "Get commit history for current branch. Like `git log`.
 
-   Walks parent chain from current commit to root.
+   Walks the first-parent chain from the branch head or an explicit commit.
    Returns seq of commit snapshots, most recent first.
 
    Example:
      (history idx)
      ; => [{:commit-id #uuid \"...\" :parents #{...} ...}
      ;     {:commit-id #uuid \"...\" :parents #{...} ...}]"
-  [idx]
-  (when-let [edge-store (p/raw-storage idx)]
-    (let [branch (p/current-branch idx)]
-      (loop [ref branch
-             commits []]
-        ;; Commits are stored in edge-store
-        (if-let [snapshot (k/get edge-store ref nil {:sync? true})]
-          (let [parents (:parents snapshot #{})
-                parent-commit (first parents)]
-            (if parent-commit
-              (recur parent-commit (conj commits snapshot))
-              ;; No more parents (empty set), this is the root commit
-              (conj commits snapshot)))
-          ;; Ref not found
-          commits)))))
+  ([idx] (history idx (p/current-branch idx)))
+  ([idx start]
+   (when-let [edge-store (p/raw-storage idx)]
+     (loop [ref start
+            commits []]
+       (if-let [snapshot (when ref (k/get edge-store ref nil {:sync? true}))]
+         (recur (first (:parents snapshot)) (conj commits snapshot))
+         commits)))))
 
 (defn ancestors
   "Get all ancestor commits. Like `git rev-list HEAD`.

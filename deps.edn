@@ -61,6 +61,12 @@
          :main-opts ["-m" "nrepl.cmdline"
                      "--middleware" "[cider.nrepl/cider-middleware]"]}
 
+  ;; Check the adapter with the versions used by downstream Spindel rooms
+  ;; while the default suite continues to cover Yggdrasil 0.1.2.
+  :yggdrasil-0.5
+  {:override-deps {org.replikativ/yggdrasil {:mvn/version "0.5.74"}
+                   org.replikativ/konserve {:mvn/version "0.9.428"}}}
+
   :test {:extra-paths ["test"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1" :git/sha "dfb30dd"}}
